@@ -1,0 +1,236 @@
+import os, sqlite3, json, secrets, io, re, hmac
+from pathlib import Path
+from flask import Flask, request, session, redirect, url_for, render_template_string, abort, send_file, flash, g as ctx
+from openpyxl import load_workbook, Workbook
+from PIL import Image
+from werkzeug.security import check_password_hash, generate_password_hash
+app=Flask(__name__)
+app.secret_key=os.environ.get('SECRET_KEY') or secrets.token_hex(32)
+app.config.update(MAX_CONTENT_LENGTH=30*1024*1024, SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE='Lax', SESSION_COOKIE_SECURE=os.environ.get('HTTPS','1')=='1')
+root=Path(os.environ.get('DATA_DIR','data')); root.mkdir(parents=True,exist_ok=True)
+def roomroot(): return root/'rooms'/ctx.room
+def db():
+ c=sqlite3.connect(roomroot()/'oc.sqlite'); c.row_factory=sqlite3.Row; return c
+def parse(file):
+ w=load_workbook(file,read_only=True,data_only=True); out=[]
+ for s in w:
+  rows=iter(s.values); heads=next(rows,()); names=[i for i,h in enumerate(heads) if str(h).strip().casefold() in ('名前','氏名','キャラクター名','name','character name')];
+  if not names: continue
+  for row in rows:
+   name=' '.join(str(row[i]).strip() for i in names if i<len(row) and row[i] is not None).strip()
+   if not name: continue
+   fields={}; counts={}
+   for i,h in enumerate(heads):
+    if h is None or i in names: continue
+    k=str(h); counts[k]=counts.get(k,0)+1; k=k if counts[k]==1 else k+' '+str(counts[k]); v=row[i] if i<len(row) else None
+    fields[k]='' if v is None else str(v)
+   out.append((name,fields,s.title))
+ w.close(); return out
+def init():
+ with db() as c:
+  c.executescript('CREATE TABLE IF NOT EXISTS chars(id INTEGER PRIMARY KEY,name TEXT,fields TEXT,grp TEXT,auto INTEGER DEFAULT 1,weight TEXT DEFAULT "",public INTEGER DEFAULT 1,edited TEXT DEFAULT "[]"); CREATE TABLE IF NOT EXISTS pics(id INTEGER PRIMARY KEY,cid INTEGER,data BLOB); CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY,v TEXT);')
+def admin(): return bool(getattr(ctx,'room',None)) and session.get('owner')==ctx.room
+def guard():
+ if not admin(): abort(403)
+ if request.method=='POST' and not hmac.compare_digest(session.get('csrf','!'),request.form.get('csrf','')): abort(403)
+def token():
+ if 'csrf' not in session: session['csrf']=secrets.token_hex(24)
+ return session['csrf']
+def weight(r,f):
+ if not r['auto']: return r['weight']
+ try:
+  h=float(re.sub(r'\s*cm$','',f.get('身長',''),flags=re.I)); return str(round((h/100)**2*22,1)) if 0<h<1e9 else ''
+ except (ValueError,TypeError): return ''
+BASE='''<!doctype html><html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>OC ROOM</title><style>*{box-sizing:border-box}body{margin:0;background:#f7f5fa;color:#292438;font:16px system-ui,sans-serif}header{background:#fff;border-bottom:1px solid #e5deee;padding:18px 5%;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}a{color:#66509b;text-decoration:none}header b{font-size:24px;letter-spacing:3px}main{max-width:1100px;margin:auto;padding:24px 16px}h1{font-size:28px}h2{font-size:19px}.muted{color:#756e83;font-size:13px}.panel,.tile{background:white;border:1px solid #e6e0ef;border-radius:18px;padding:18px;margin-bottom:14px}.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(145px,1fr));gap:12px}.tile{padding:0;overflow:hidden;color:inherit;margin:0}.tile div{padding:12px}.portrait{width:100%;height:190px;object-fit:contain;background:#eee9f5;display:block}.placeholder{height:190px;background:#eee9f5;display:grid;place-items:center;color:#9386a9}input,textarea,select,button{font:inherit;border:1px solid #d9d0e6;border-radius:10px;padding:11px;max-width:100%}input:not([type=checkbox]),textarea,select{width:100%;background:white}textarea{min-height:75px}button,.btn{background:#7056a5;color:white;border:0;border-radius:10px;padding:11px 16px;display:inline-block;cursor:pointer}label{display:block;margin:12px 0 5px}dl{display:grid;grid-template-columns: minmax(80px,25%) 1fr;gap:12px}dt{color:#756e83}dd{margin:0;white-space:pre-wrap;overflow-wrap:anywhere}.bar{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.gallery{display:flex;gap:10px;flex-wrap:wrap}.gallery img{max-width:100%;max-height:420px;object-fit:contain}.notice{background:#eee8f8;padding:12px;border-radius:10px}.danger{background:#a03f56} </style><header><a href="/"><b>OC ROOM</b></a><nav class="bar"><a href="/">図鑑</a>{% if admin %}<a href="/manage">管理</a><form method="post" action="/logout"><input type="hidden" name="csrf" value="{{csrf}}"><button>ログアウト</button></form>{% else %}<a href="/login">管理者ログイン</a>{% endif %}</nav></header><main>{% for m in get_flashed_messages() %}<p class="notice">{{m}}</p>{% endfor %}'''
+def page(body,**kw):
+ html=render_template_string(BASE+body+'</main></html>',admin=admin(),csrf=token(),**kw)
+ prefix='/room/'+ctx.room if getattr(ctx,'room',None) else ''
+ if prefix: html=re.sub(r'(href|action|src)="/(?!/)',lambda m:m[1]+'="'+prefix+'/',html)
+ return html
+
+@app.route('/')
+def index():
+ q=request.args.get('q','').casefold(); g=request.args.get('g','')
+ with db() as c: rows=c.execute('SELECT *, (SELECT min(id) FROM pics WHERE cid=chars.id) pic FROM chars '+('' if admin() else 'WHERE public=1')+' ORDER BY id').fetchall()
+ groups=sorted(set(r['grp'] for r in rows)); rows=[r for r in rows if (not g or r['grp']==g) and q in (r['name']+' '+r['fields']+' '+r['grp']).casefold()]
+ return page('''<div class="panel bar"><a class="btn" href="/tools/groups">グループ</a><a class="btn" href="/tools/relations">相関図</a><a class="btn" href="/tools/family">家系図</a><a class="btn" href="/tools/world">世界観</a><a class="btn" href="/tools/timeline">年表</a><a class="btn" href="/tools/gallery">イラスト</a><a class="btn" href="/tools/height">身長比較</a><a class="btn" href="/tools/rank">ランキング</a><a class="btn" href="/tools/gacha">ガチャ</a><a class="btn" href="/tools/favorites">お気に入り</a><a class="btn" href="/tools/notes">創作メモ</a></div><p class="muted">CHARACTER ARCHIVE</p><h1>キャラクター図鑑</h1><form class="panel" method="get"><input name="q" placeholder="名前・能力・設定を検索" value="{{q}}"><label>グループ</label><select name="g"><option value="">すべて</option>{% for x in groups %}<option {% if x==g %}selected{% endif %}>{{x}}</option>{% endfor %}</select><p><button>検索</button></p></form><p class="muted">{{rows|length}} 人</p><div class="grid">{% for r in rows %}<a class="tile" href="/c/{{r.id}}">{% if r.pic %}<img class="portrait" loading="lazy" src="/pic/{{r.pic}}">{% else %}<div class="placeholder">画像未登録</div>{% endif %}<div><small class="muted">{{r.grp}} {% if not r.public %}・非公開{% endif %}</small><br><b>{{r.name}}</b></div></a>{% endfor %}</div>''',rows=rows,q=request.args.get('q',''),groups=groups,g=g)
+def get(c,id):
+ r=c.execute('SELECT * FROM chars WHERE id=?',(id,)).fetchone()
+ if not r or (not r['public'] and not admin()): abort(404)
+ return r
+@app.route('/c/<int:id>')
+def detail(id):
+ with db() as c: r=get(c,id); pics=c.execute('SELECT id FROM pics WHERE cid=?',(id,)).fetchall()
+ f=json.loads(r['fields']); w=weight(r,f); f={k:v for k,v in f.items() if v and k not in ('体重','誕生月','誕生日')}; raw=json.loads(r['fields']);
+ if raw.get('誕生月') and raw.get('誕生日'): f['誕生日']=raw['誕生月']+'月'+raw['誕生日']+'日'
+ else:
+  for k in ('誕生月','誕生日'):
+   if raw.get(k): f[k]=raw[k]
+ if w: f['体重']=w+' kg'
+ return page('''<a href="/">← 一覧</a><h1>{{r.name}}</h1><p class="muted">{{r.grp}}</p>{% if admin %}<a class="btn" href="/edit/{{r.id}}">編集する</a>{% endif %}<div class="panel gallery">{% for p in pics %}<img src="/pic/{{p.id}}">{% else %}<p class="muted">画像未登録</p>{% endfor %}</div><section class="panel"><h2>プロフィール</h2><dl>{% for k,v in f.items() %}<dt>{{k}}</dt><dd>{{v}}</dd>{% endfor %}</dl></section>''',r=r,pics=pics,f=f)
+@app.route('/pic/<int:id>')
+def pic(id):
+ with db() as c: p=c.execute('SELECT * FROM pics WHERE id=?',(id,)).fetchone();
+ if not p: abort(404)
+ with db() as c: get(c,p['cid'])
+ return send_file(io.BytesIO(p['data']),mimetype='image/webp',max_age=0)
+@app.route('/login',methods=['GET','POST'])
+def login():
+ if request.method=='POST':
+  if not hmac.compare_digest(session.get('csrf','!'),request.form.get('csrf','')): abort(403)
+  with accounts() as c: user=c.execute('SELECT password FROM accounts WHERE slug=?',(ctx.room,)).fetchone()
+  if user and check_password_hash(user[0],request.form.get('password','')): session.clear(); session['owner']=ctx.room; return redirect('/manage')
+  flash('ログインできませんでした。')
+ return page('''<div class="panel"><h1>管理者ログイン</h1><form method="post"><input type="hidden" name="csrf" value="{{csrf}}"><label>パスワード</label><input type="password" name="password" required><p><button>ログイン</button></p></form></div>''')
+@app.post('/logout')
+def logout(): guard(); session.clear(); return redirect('/')
+@app.route('/manage')
+def manage():
+ guard(); return page('''<h1>管理メニュー</h1><div class="panel"><h2>Excelの再読み込み</h2><form action="/import" method="post" enctype="multipart/form-data"><input type="hidden" name="csrf" value="{{csrf}}"><input type="file" name="file" accept=".xlsx" required><label>読み込み方法</label><select name="mode"><option value="merge">既存更新・新規追加</option><option value="new">新規のみ</option><option value="replace">全件入れ替え</option></select><label><input type="checkbox" name="keep" checked> 手動編集した設定を優先</label><label><input type="checkbox" name="images" checked> 既存画像を保持</label><label><input type="checkbox" name="weights" checked> 体重設定を保持</label><label><input type="checkbox" name="confirm"> 全件入れ替えの場合、削除を承認</label><p><button>読み込む</button></p></form><p class="muted">名前・読み・種族で照合します。重複名は安全のため更新を中止します。</p></div><div class="panel"><form action="/new" method="post"><input type="hidden" name="csrf" value="{{csrf}}"><input name="name" placeholder="新しいキャラクター名" required><p><button>キャラクター追加</button></p></form><a href="/export">Excel書き出し</a>　<a href="/backup">直前のバックアップ取得</a></div>''')
+@app.post('/new')
+def new():
+ guard()
+ with db() as c: id=c.execute('INSERT INTO chars(name,fields,grp) VALUES(?,?,?)',(request.form['name'],json.dumps({'身長':'','能力':'','性格':''}),'未分類')).lastrowid
+ return redirect('/edit/'+str(id))
+@app.route('/edit/<int:id>',methods=['GET','POST'])
+def edit(id):
+ guard()
+ with db() as c:
+  r=get(c,id); f=json.loads(r['fields']); pics=c.execute('SELECT id FROM pics WHERE cid=?',(id,)).fetchall()
+  if request.method=='POST':
+   nf={k.strip():v for k,v in zip(request.form.getlist('key'),request.form.getlist('val')) if k.strip()}; edited=set(json.loads(r['edited']))|{k for k in set(f)|set(nf) if f.get(k)!=nf.get(k)}
+   c.execute('UPDATE chars SET name=?,fields=?,grp=?,auto=?,weight=?,public=?,edited=? WHERE id=?',(request.form['name'],json.dumps(nf,ensure_ascii=False),request.form['grp'],int('auto' in request.form),request.form.get('weight',''),int('public' in request.form),json.dumps(list(edited),ensure_ascii=False),id))
+   for p in request.form.getlist('remove'): c.execute('DELETE FROM pics WHERE id=? AND cid=?',(p,id))
+   for upload in request.files.getlist('images'):
+    if not upload.filename: continue
+    try:
+     im=Image.open(upload); im.thumbnail((2200,2200)); buf=io.BytesIO(); im.convert('RGBA').save(buf,'WEBP',quality=88); c.execute('INSERT INTO pics(cid,data) VALUES(?,?)',(id,buf.getvalue()))
+    except Exception: flash('画像を読み込めませんでした: '+upload.filename)
+   return redirect('/c/'+str(id))
+ return page('''<h1>キャラクター編集</h1><form class="panel" method="post" enctype="multipart/form-data"><input type="hidden" name="csrf" value="{{csrf}}"><label>名前</label><input name="name" value="{{r.name}}" required><label>グループ</label><input name="grp" value="{{r.grp}}"><label><input type="checkbox" name="public" {% if r.public %}checked{% endif %}> 一般公開</label><div id="fields">{% for k,v in f.items() %}<div class="field"><label>項目名</label><input name="key" value="{{k}}"><textarea name="val">{{v}}</textarea><button type="button" onclick="this.parentNode.remove();calc()">項目削除</button></div>{% endfor %}</div><p><button type="button" onclick="add()">＋ 設定項目</button></p><label><input id="auto" type="checkbox" name="auto" {% if r.auto %}checked{% endif %}> 身長から体重を自動算出</label><input id="weight" name="weight" value="{{w}}" placeholder="体重 kg"><label>画像追加（複数可）</label><input type="file" name="images" accept="image/*" multiple><div class="gallery">{% for p in pics %}<label><img width="110" src="/pic/{{p.id}}"><input type="checkbox" name="remove" value="{{p.id}}">削除</label>{% endfor %}</div><p><button>保存する</button></p></form><form method="post" action="/delete/{{r.id}}" onsubmit="return confirm('削除しますか？')"><input type="hidden" name="csrf" value="{{csrf}}"><button class="danger">キャラクター削除</button></form><script>const a=document.querySelector('#auto'),w=document.querySelector('#weight');function calc(){w.readOnly=a.checked;if(a.checked){let h=[...document.querySelectorAll('.field')].find(x=>x.querySelector('input').value==='身長');let n=h?Number(h.querySelector('textarea').value.replace(/cm$/i,'')):0;w.value=n>0?((n/100)**2*22).toFixed(1):''}}function add(){let d=document.createElement('div');d.className='field';d.innerHTML='<label>項目名</label><input name="key"><textarea name="val"></textarea><button type="button" onclick="this.parentNode.remove();calc()">項目削除</button>';document.querySelector('#fields').append(d)}document.querySelector('form.panel').addEventListener('input',calc);calc()</script>''',r=r,f=f,pics=pics,w=weight(r,f))
+@app.post('/delete/<int:id>')
+def delete(id):
+ guard()
+ with db() as c: c.execute('DELETE FROM pics WHERE cid=?',(id,)); c.execute('DELETE FROM chars WHERE id=?',(id,))
+ return redirect('/')
+@app.post('/import')
+def imp():
+ guard()
+ try: rows=parse(io.BytesIO(request.files['file'].read()))
+ except Exception: flash('Excelを読み込めませんでした。'); return redirect('/manage')
+ mode=request.form.get('mode'); names=[(n,f.get('読み',''),f.get('種族','')) for n,f,g in rows]
+ if not rows or len(set(names))!=len(names) or (mode=='replace' and 'confirm' not in request.form): flash('空のファイル、重複名、または削除未承認のため中止しました。'); return redirect('/manage')
+ with db() as c:
+  old=c.execute('SELECT * FROM chars').fetchall(); mapping={(r['name'],json.loads(r['fields']).get('読み',''),json.loads(r['fields']).get('種族','')):r for r in old}
+  if len(mapping)!=len(old): flash('既存データに同一の照合キーがあります。'); return redirect('/manage')
+  with sqlite3.connect(roomroot()/'backup.sqlite') as b: c.backup(b)
+  for n,f,g in rows:
+   r=mapping.get((n,f.get('読み',''),f.get('種族','')))
+   if not r: c.execute('INSERT INTO chars(name,fields,grp) VALUES(?,?,?)',(n,json.dumps(f,ensure_ascii=False),g)); continue
+   if mode=='new': continue
+   if 'keep' in request.form:
+    prev=json.loads(r['fields']); edited=json.loads(r['edited']);
+    for k in edited:
+     if k in prev: f[k]=prev[k]
+     else: f.pop(k,None)
+   c.execute('UPDATE chars SET fields=?,grp=?,edited=? WHERE id=?',(json.dumps(f,ensure_ascii=False),g,r['edited'] if 'keep' in request.form else '[]',r['id']))
+   if 'images' not in request.form: c.execute('DELETE FROM pics WHERE cid=?',(r['id'],))
+   if 'weights' not in request.form: c.execute('UPDATE chars SET auto=1,weight="" WHERE id=?',(r['id'],))
+  if mode=='replace':
+   for n,r in mapping.items():
+    if n not in names: c.execute('DELETE FROM pics WHERE cid=?',(r['id'],)); c.execute('DELETE FROM chars WHERE id=?',(r['id'],))
+ flash(f'{len(rows)} 件のExcelデータを処理しました。'); return redirect('/manage')
+@app.route('/backup')
+def backup():
+ guard(); p=roomroot()/'backup.sqlite'
+ if not p.exists(): abort(404)
+ return send_file(p.resolve(),as_attachment=True,download_name='oc-backup.sqlite')
+@app.route('/export')
+def export():
+ guard(); w=Workbook(); s=w.active; s.title='キャラクター'
+ with db() as c: rows=c.execute('SELECT * FROM chars').fetchall()
+ keys=list(dict.fromkeys(k for r in rows for k in json.loads(r['fields']) if k!='体重')); s.append(['名前']+keys+['体重'])
+ for r in rows:
+  f=json.loads(r['fields']); s.append([r['name']]+[f.get(k,'') for k in keys]+[weight(r,f)])
+  for cell in s[s.max_row]:
+   if cell.data_type=='f': cell.data_type='s'
+ b=io.BytesIO(); w.save(b); b.seek(0); return send_file(b,as_attachment=True,download_name='OC_ROOM.xlsx')
+def accounts():
+ c=sqlite3.connect(root/'accounts.sqlite'); c.execute('CREATE TABLE IF NOT EXISTS accounts(slug TEXT PRIMARY KEY,title TEXT NOT NULL,password TEXT NOT NULL)'); return c
+@app.before_request
+def select_room():
+ ctx.room=request.environ.get('oc.room')
+ if ctx.room:
+  with accounts() as c: exists=c.execute('SELECT 1 FROM accounts WHERE slug=?',(ctx.room,)).fetchone()
+  if not exists: abort(404)
+  roomroot().mkdir(parents=True,exist_ok=True); init()
+ elif request.path not in ('/','/register','/enter'): abort(404)
+@app.after_request
+def prefix_redirect(response):
+ if getattr(ctx,'room',None) and response.location and response.location.startswith('/') and not response.location.startswith('//'):
+  response.location='/room/'+ctx.room+response.location
+ return response
+original_index=app.view_functions['index']
+def home():
+ if ctx.room: return original_index()
+ return page('''<h1>自分だけのキャラクター図鑑を作ろう</h1><div class="panel"><h2>新しい図鑑を作成</h2><form method="post" action="/register"><input type="hidden" name="csrf" value="{{csrf}}"><label>図鑑名</label><input name="title" required maxlength="100"><label>URL用ID（英数字・ハイフン）</label><input name="slug" required pattern="[a-z0-9-]{3,40}"><label>管理者パスワード（12文字以上）</label><input type="password" name="password" minlength="12" required><p><button>図鑑を作る</button></p></form></div><div class="panel"><h2>既存の図鑑を開く</h2><form method="get" action="/enter"><input name="slug" placeholder="URL用ID" required><p><button>開く</button></p></form></div>''')
+app.view_functions['index']=home
+@app.get('/enter')
+def enter():
+ slug=request.args.get('slug','');
+ if not re.fullmatch(r'[a-z0-9-]{3,40}',slug): abort(400)
+ return redirect('/room/'+slug+'/')
+@app.post('/register')
+def register():
+ if not hmac.compare_digest(session.get('csrf','!'),request.form.get('csrf','')): abort(403)
+ slug=request.form.get('slug',''); title=request.form.get('title','').strip(); pw=request.form.get('password','')
+ if not re.fullmatch(r'[a-z0-9-]{3,40}',slug) or not 1<=len(title)<=100 or not 12<=len(pw)<=256: abort(400)
+ try:
+  with accounts() as c: c.execute('INSERT INTO accounts VALUES(?,?,?)',(slug,title,generate_password_hash(pw)))
+ except sqlite3.IntegrityError: flash('このIDは使用されています。'); return redirect('/')
+ session.clear(); session['owner']=slug; return redirect('/room/'+slug+'/manage')
+class RoomMiddleware:
+ def __init__(self,inner): self.inner=inner
+ def __call__(self,environ,start):
+  m=re.match(r'^/room/([a-z0-9-]{3,40})(/.*)?$',environ.get('PATH_INFO',''))
+  if m: environ['oc.room']=m[1]; environ['PATH_INFO']=m[2] or '/'
+  return self.inner(environ,start)
+app.wsgi_app=RoomMiddleware(app.wsgi_app)
+# Additional creative tools
+@app.route('/tools/<kind>',methods=['GET','POST'])
+def creative(kind):
+ if kind not in ('groups','relations','family','world','timeline','notes','height','rank','gacha','gallery','favorites'): abort(404)
+ with db() as c:
+  rows=c.execute('SELECT *, (SELECT min(id) FROM pics WHERE cid=chars.id) pic FROM chars '+('' if admin() else 'WHERE public=1')).fetchall()
+  key='tool:'+kind
+  record=c.execute('SELECT v FROM meta WHERE k=?',(key,)).fetchone()
+  items=json.loads(record[0]) if record else []
+  if request.method=='POST':
+   guard()
+   if request.form.get('remove') is not None:
+    i=int(request.form['remove']); items.pop(i) if 0<=i<len(items) else None
+   else:
+    item={k:request.form.get(k,'') for k in ('title','body','a','b','color','date','parent')}; item['members']=request.form.getlist('members'); item['private']='private' in request.form
+    if not item['title'].strip(): abort(400)
+    if kind in ('relations','family') and (item['a']==item['b'] or not {item['a'],item['b']}<=set(str(r['id']) for r in rows)): abort(400)
+    items.append(item)
+   c.execute('INSERT OR REPLACE INTO meta VALUES(?,?)',(key,json.dumps(items,ensure_ascii=False)))
+   return redirect('/tools/'+kind)
+ names={str(r['id']):r['name'] for r in rows}; visible=set(names)
+ items=[(i,x) for i,x in enumerate(items) if (admin() or not x.get('private')) and (kind not in ('relations','family') or {x['a'],x['b']}<=visible)]
+ labels={'groups':'グループ','relations':'相関図','family':'家系図','world':'世界観図鑑','timeline':'年表','notes':'創作メモ','height':'身長比較','rank':'実力ランキング','gacha':'ガチャ','gallery':'イラスト','favorites':'お気に入り'}
+ def num(r,k):
+  try:return float(re.sub(r'cm$','',json.loads(r['fields']).get(k,'')))
+  except:return 0
+ if kind=='height': rows=sorted(rows,key=lambda r:num(r,'身長'),reverse=True)
+ if kind=='rank': rows=sorted(rows,key=lambda r:num(r,'実力値'),reverse=True)
+ return page(TOOLS,kind=kind,label=labels[kind],rows=rows,items=items,names=names,values={str(r['id']):num(r,'身長' if kind=='height' else '実力値') for r in rows},maxheight=max([num(r,'身長') for r in rows]+[1]))
+TOOLS='''<a href="/">← 図鑑</a><h1>{{label}}</h1>
+{% if kind in ('height','rank') %}<div class="panel">{% for r in rows %}<p><a href="/c/{{r.id}}">{{r.name}}</a>　{{values[r.id|string] or '未設定'}}{% if kind=='height' %} cm<div style="height:12px;background:#a58bce;width:{{100*values[r.id|string]/maxheight}}%"></div>{% endif %}</p>{% endfor %}</div>
+{% elif kind=='gallery' %}<div class="grid">{% for r in rows if r.pic %}<a class="tile" href="/c/{{r.id}}"><img class="portrait" src="/pic/{{r.pic}}"><div>{{r.name}}</div></a>{% endfor %}</div>
+{% elif kind=='gacha' %}<div class="panel"><button onclick="draw(1)">1回</button> <button onclick="draw(10)">10連</button><div id="result"></div></div><script>const pool={{names.values()|list|tojson}};function draw(n){let e=document.querySelector('#result');e.replaceChildren();for(let i=0;i<n&&pool.length;i++){let p=document.createElement('p');p.textContent=pool[Math.floor(Math.random()*pool.length)];e.append(p)}}</script>
+{% else %}{% if kind in ('relations','family') %}<div class="panel" style="overflow:auto"><svg id="graph" width="640" height="420" viewBox="0 0 640 420"></svg></div><script>const edges={{items|map(attribute=1)|list|tojson}},names={{names|tojson}},svg=document.querySelector('#graph'),ns='http://www.w3.org/2000/svg';let ids=[...new Set(edges.flatMap(e=>[e.a,e.b]))],pos={};ids.forEach((id,i)=>{let a=i*2*Math.PI/ids.length;pos[id]=[320+240*Math.cos(a),210+155*Math.sin(a)]});function el(t,a,txt){let x=document.createElementNS(ns,t);Object.entries(a).forEach(([k,v])=>x.setAttribute(k,v));if(txt)x.textContent=txt;svg.append(x)}edges.forEach(e=>{let a=pos[e.a],b=pos[e.b];el('line',{x1:a[0],y1:a[1],x2:b[0],y2:b[1],stroke:/^#[0-9a-f]{6}$/i.test(e.color)?e.color:'#9075bb','stroke-width':2});el('text',{x:(a[0]+b[0])/2,y:(a[1]+b[1])/2,'text-anchor':'middle',fill:'#493665'},e.title)});ids.forEach(id=>{let p=pos[id];el('circle',{cx:p[0],cy:p[1],r:23,fill:'#e5daf5'});el('text',{x:p[0],y:p[1]+39,'text-anchor':'middle','font-size':12},names[id])})</script>{% endif %}
+{% for i,x in items %}<div class="panel"><h2>{{x.title}} {% if x.private %}（非公開）{% endif %}</h2><p>{{x.date}} {{x.parent}}</p>{% if kind in ('relations','family') %}<p>{{names.get(x.a)}} → {{names.get(x.b)}}</p>{% endif %}<p style="white-space:pre-wrap">{{x.body}}</p>{% for id in x.members if id in names %}<a class="btn" href="/c/{{id}}">{{names[id]}}</a> {% endfor %}{% if admin %}<form method="post"><input type="hidden" name="csrf" value="{{csrf}}"><button class="danger" name="remove" value="{{i}}">削除</button></form>{% endif %}</div>{% endfor %}
+{% if admin %}<form class="panel" method="post"><input type="hidden" name="csrf" value="{{csrf}}"><h2>新規追加</h2><label>名称・関係名</label><input name="title" required>{% if kind in ('relations','family') %}<label>キャラ1</label><select name="a">{% for r in rows %}<option value="{{r.id}}">{{r.name}}</option>{% endfor %}</select><label>キャラ2</label><select name="b">{% for r in rows %}<option value="{{r.id}}">{{r.name}}</option>{% endfor %}</select><label>線の色</label><input type="color" name="color" value="#9075bb">{% elif kind in ('groups','favorites') %}<label>親グループ名（任意）</label><input name="parent"><label>メンバー（複数選択）</label>{% for r in rows %}<label><input type="checkbox" name="members" value="{{r.id}}"> {{r.name}}</label>{% endfor %}{% elif kind=='timeline' %}<label>日付・年代</label><input name="date">{% endif %}<label>説明</label><textarea name="body"></textarea><label><input type="checkbox" name="private" {% if kind=='notes' %}checked{% endif %}> 非公開</label><p><button>追加する</button></p></form>{% endif %}{% endif %}'''
+if __name__=='__main__': app.run(port=8000)
+
