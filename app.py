@@ -173,7 +173,7 @@ def prefix_redirect(response):
 original_index=app.view_functions['index']
 def home():
  if ctx.room: return original_index()
- return page('''<h1>自分だけのキャラクター図鑑を作ろう</h1><div class="panel"><h2>新しい図鑑を作成</h2><form method="post" action="/register"><input type="hidden" name="csrf" value="{{csrf}}"><label>図鑑名</label><input name="title" required maxlength="100"><label>URL用ID（英数字・ハイフン）</label><input name="slug" required pattern="[a-z0-9-]{3,40}"><label>管理者パスワード（12文字以上）</label><input type="password" name="password" minlength="12" required><p><button>図鑑を作る</button></p></form></div><div class="panel"><h2>既存の図鑑を開く</h2><form method="get" action="/enter"><input name="slug" placeholder="URL用ID" required><p><button>開く</button></p></form></div>''')
+ return page('''<h1>自分だけのキャラクター図鑑を作ろう</h1><div class="panel"><h2>新しい図鑑を作成</h2><form method="post" action="/register"><input type="hidden" name="csrf" value="{{csrf}}"><label>図鑑名</label><input name="title" required maxlength="100"><label>URL用ID（英数字・ハイフン）</label><input name="slug" required autocapitalize="none" autocorrect="off" spellcheck="false" minlength="3" maxlength="40"><label>管理者パスワード（12文字以上）</label><input type="password" name="password" minlength="12" maxlength="256" required><p><button>図鑑を作る</button></p></form></div><div class="panel"><h2>既存の図鑑を開く</h2><form method="get" action="/enter"><input name="slug" placeholder="URL用ID" required><p><button>開く</button></p></form></div>''')
 app.view_functions['index']=home
 @app.get('/enter')
 def enter():
@@ -182,9 +182,11 @@ def enter():
  return redirect('/room/'+slug+'/')
 @app.post('/register')
 def register():
- if not hmac.compare_digest(session.get('csrf','!'),request.form.get('csrf','')): abort(403)
- slug=request.form.get('slug',''); title=request.form.get('title','').strip(); pw=request.form.get('password','')
- if not re.fullmatch(r'[a-z0-9-]{3,40}',slug) or not 1<=len(title)<=100 or not 12<=len(pw)<=256: abort(400)
+ if not hmac.compare_digest(session.get('csrf','!'),request.form.get('csrf','')): flash('認証情報が期限切れです。もう一度入力してください。'); return redirect('/')
+ slug=request.form.get('slug','').strip().lower(); title=request.form.get('title','').strip(); pw=request.form.get('password','')
+ if not re.fullmatch(r'[a-z0-9-]{3,40}',slug): flash('URL用IDは半角英数字とハイフンで3〜40文字にしてください。'); return redirect('/')
+ if not 1<=len(title)<=100: flash('図鑑名を1〜100文字で入力してください。'); return redirect('/')
+ if not 12<=len(pw)<=256: flash('パスワードは12〜256文字で入力してください。'); return redirect('/')
  try:
   with accounts() as c: c.execute('INSERT INTO accounts VALUES(?,?,?)',(slug,title,generate_password_hash(pw)))
  except sqlite3.IntegrityError: flash('このIDは使用されています。'); return redirect('/')
