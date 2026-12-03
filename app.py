@@ -82,17 +82,38 @@ def search_groups(c,rows):
  rec=c.execute("SELECT v FROM meta WHERE k='tool:groups'").fetchone()
  items=json.loads(rec[0]) if rec else []
  return {str(i):x for i,x in enumerate(items) if admin() or not x.get('private')}
+SORTS={}
+SORT_OPTIONS=[('','登録順（古い順）')]
+for key,field,label in [('age','年齢','年齢'),('height','身長','身長'),('weight','体重','体重'),('name','name','名前'),('species','種族','種族'),('ability','能力','能力'),('job','職業','職業'),('group','所属','所属'),('id','id','登録順')]:
+ for desc in (False,True):
+  k=key+('_desc' if desc else '_asc'); SORTS[k]=(field,desc)
+  if key=='id' and not desc: continue
+  SORT_OPTIONS.append((k,label+('（新しい順）' if key=='id' else ('（降順）' if desc else '（昇順）'))))
+def field_text(r,k):
+ f=json.loads(r['fields']); aliases={'種族':['種族','種族名'],'能力':['能力','能力名','特殊能力','権能'],'所属':['所属','所属組織','組織'],'読み':['読み','ふりがな','読み仮名'],'職業':['職業','役職']}
+ return next((str(f[x]).strip() for x in aliases.get(k,[k]) if f.get(x) is not None and str(f[x]).strip()), '') or (r['grp'] if k=='所属' else '')
+def field_number(r,k):
+ import unicodedata, math
+ v=unicodedata.normalize('NFKC',field_text(r,k)).replace(',','').strip().lower()
+ m=re.fullmatch(r'(?:約)?\s*(\d+(?:\.\d+)?)\s*(兆|億|万)?\s*(歳|才|年|cm|m|km|kg|g|t|センチ|メートル|キロ)?',v)
+ if not m:return None
+ unit=m[3]; allowed={'年齢':(None,'歳','才','年'),'身長':(None,'cm','m','km','センチ','メートル'),'体重':(None,'kg','g','t','キロ')}
+ if unit not in allowed[k]:return None
+ n=float(m[1])*{None:1,'万':1e4,'億':1e8,'兆':1e12}[m[2]]*{'m':100,'km':100000,'メートル':100,'g':.001,'t':1000}.get(unit,1)
+ return n if math.isfinite(n) else None
 def filtered_rows(c,rows,q,g,sort):
  groups=search_groups(c,rows)
  members={str(x) for x in groups.get(g[6:],{}).get('members',[])} if g.startswith('group:') else None
  rows=[r for r in rows if (not g or (str(r['id']) in members if members is not None else r['grp']==g)) and q.casefold() in (r['name']+' '+r['fields']+' '+r['grp']).casefold()]
- def age(r):
-  import unicodedata
-  v=unicodedata.normalize('NFKC',str(json.loads(r['fields']).get('年齢',''))).replace(',','').strip()
-  m=re.fullmatch(r'(?:約)?\s*(\d+(?:\.\d+)?)\s*(兆|億|万)?\s*(?:歳|才|年)?',v)
-  return float(m[1])*{'兆':1e12,'億':1e8,'万':1e4,None:1}[m[2]] if m else None
- if sort in ('age_asc','age_desc'):
-  rows.sort(key=lambda r:(age(r) is None, (age(r) or 0)*(1 if sort=='age_asc' else -1)))
+ if sort in SORTS:
+  field,desc=SORTS[sort]
+  def val(r):
+   if field=='id': return r['id']
+   if field=='name': return field_text(r,'読み') or r['name']
+   if field in ('年齢','身長','体重'): return field_number(r,field)
+   return field_text(r,field)
+  known=[r for r in rows if val(r) is not None and val(r)!='']; unknown=[r for r in rows if val(r) is None or val(r)=='']
+  rows=sorted(known,key=lambda r:val(r).casefold() if isinstance(val(r),str) else val(r),reverse=desc)+unknown
  return rows
 @app.route('/')
 def index():
@@ -100,7 +121,7 @@ def index():
  with db() as c: rows=c.execute('SELECT *, (SELECT min(id) FROM pics WHERE cid=chars.id) pic FROM chars '+('' if admin() else 'WHERE public=1')+' ORDER BY id').fetchall()
  sort=request.args.get('sort',''); groups=sorted(set(r['grp'] for r in rows if r['grp']));
  with db() as c: custom=search_groups(c,rows); rows=filtered_rows(c,rows,q,g,sort)
- return page('''<div class="panel toolmenu"><a class="btn" href="/tools/groups">グループ</a><a class="btn" href="/tools/relations">相関図</a><a class="btn" href="/tools/world">世界観</a><a class="btn" href="/tools/gallery">イラスト</a><a class="btn" href="/tools/height">身長比較</a><a class="btn" href="/tools/gacha">ガチャ</a><a class="btn" href="/tools/notes">創作メモ</a></div><p class="muted">CHARACTER ARCHIVE</p><h1>キャラクター図鑑</h1><form class="panel" method="get"><input name="q" placeholder="名前・能力・設定を検索" value="{{q}}"><label>グループ</label><select name="g"><option value="">すべて</option>{% for x in groups %}<option {% if x==g %}selected{% endif %}>{{x}}</option>{% endfor %}{% for i,x in custom.items() %}<option value="group:{{i}}" {% if g=='group:'+i %}selected{% endif %}>{{x.title}}</option>{% endfor %}</select><label>並び順</label><select name="sort"><option value="">登録順</option><option value="age_asc" {% if sort=='age_asc' %}selected{% endif %}>年齢が低い順</option><option value="age_desc" {% if sort=='age_desc' %}selected{% endif %}>年齢が高い順</option></select><p><button>検索</button></p></form><p class="muted">{{rows|length}} 人</p><div class="grid">{% for r in rows %}<a class="tile" href="/c/{{r.id}}?q={{q|urlencode}}&amp;g={{g|urlencode}}&amp;sort={{sort|urlencode}}">{% if r.pic %}<img class="portrait" loading="lazy" src="/pic/{{r.pic}}">{% else %}<div class="placeholder">画像未登録</div>{% endif %}<div><small class="muted">{{r.grp}} {% if not r.public %}・非公開{% endif %}</small><br><b>{{r.name}}</b></div></a>{% endfor %}</div>''',rows=rows,q=request.args.get('q',''),groups=groups,g=g,custom=custom,sort=sort)
+ return page('''<div class="panel toolmenu"><a class="btn" href="/tools/groups">グループ</a><a class="btn" href="/tools/relations">相関図</a><a class="btn" href="/tools/world">世界観</a><a class="btn" href="/tools/gallery">イラスト</a><a class="btn" href="/tools/height">身長比較</a><a class="btn" href="/tools/age">年齢比較</a><a class="btn" href="/tools/species">種族一覧</a><a class="btn" href="/tools/ability">能力一覧</a><a class="btn" href="/tools/gacha">ガチャ</a><a class="btn" href="/tools/notes">創作メモ</a></div><p class="muted">CHARACTER ARCHIVE</p><h1>キャラクター図鑑</h1><form class="panel" method="get"><input name="q" placeholder="名前・能力・設定を検索" value="{{q}}"><label>グループ</label><select name="g"><option value="">すべて</option>{% for x in groups %}<option {% if x==g %}selected{% endif %}>{{x}}</option>{% endfor %}{% for i,x in custom.items() %}<option value="group:{{i}}" {% if g=='group:'+i %}selected{% endif %}>{{x.title}}</option>{% endfor %}</select><label>並び順</label><select name="sort">{% for key,label in sort_options %}<option value="{{key}}" {% if sort==key %}selected{% endif %}>{{label}}</option>{% endfor %}</select><p><button>検索</button></p></form><p class="muted">{{rows|length}} 人</p><div class="grid">{% for r in rows %}<a class="tile" href="/c/{{r.id}}?q={{q|urlencode}}&amp;g={{g|urlencode}}&amp;sort={{sort|urlencode}}">{% if r.pic %}<img class="portrait" loading="lazy" src="/pic/{{r.pic}}">{% else %}<div class="placeholder">画像未登録</div>{% endif %}<div><small class="muted">{{r.grp}} {% if not r.public %}・非公開{% endif %}</small><br><b>{{r.name}}</b></div></a>{% endfor %}</div>''',rows=rows,q=request.args.get('q',''),groups=groups,g=g,custom=custom,sort=sort,sort_options=SORT_OPTIONS)
 def get(c,id):
  r=c.execute('SELECT * FROM chars WHERE id=?',(id,)).fetchone()
  if not r or (not r['public'] and not admin()): abort(404)
@@ -273,9 +294,27 @@ class RoomMiddleware:
   if m: environ['oc.room']=m[1]; environ['PATH_INFO']=m[2] or '/'
   return self.inner(environ,start)
 app.wsgi_app=RoomMiddleware(app.wsgi_app)
+def comparison(kind):
+ if request.method!='GET': abort(405)
+ with db() as c: rows=c.execute('SELECT *, (SELECT min(id) FROM pics WHERE cid=chars.id) pic FROM chars '+('' if admin() else 'WHERE public=1')+' ORDER BY id').fetchall()
+ field,label={'age':('年齢','年齢比較'),'height':('身長','身長比較'),'species':('種族','種族一覧'),'ability':('能力','能力一覧')}[kind]
+ numeric=kind in ('age','height'); groups={}; entries=[]
+ if numeric:
+  for r in rows: entries.append((r,field_number(r,field),field_text(r,field)))
+  entries.sort(key=lambda e:(e[1] is None, (e[1] or 0)*(1 if request.args.get('order')=='asc' else -1)))
+ else:
+  for r in rows:
+   value=field_text(r,field)
+   parts=re.split(r'[、\n；;／]',value) if kind=='ability' else [value]
+   for part in dict.fromkeys(x.strip() for x in parts if x.strip()): groups.setdefault(part,[]).append(r)
+   if not any(x.strip() for x in parts): groups.setdefault('未設定',[]).append(r)
+  groups=dict(sorted(groups.items(),key=lambda x:(x[0]=='未設定',x[0].casefold())))
+ return page(COMPARE,label=label,numeric=numeric,entries=entries,groups=groups,maximum=max([e[1] or 0 for e in entries]+[1]),order=request.args.get('order','desc'),field=field)
+COMPARE='''<a href="/">← 図鑑</a><h1>{{label}}</h1>{% if numeric %}<form class="panel" method="get"><select name="order"><option value="desc" {% if order!='asc' %}selected{% endif %}>高い順</option><option value="asc" {% if order=='asc' %}selected{% endif %}>低い順</option></select><button>適用</button></form><div class="panel">{% for r,n,raw in entries %}<div style="display:flex;gap:12px;align-items:center;margin:12px 0">{% if r.pic %}<img src="/pic/{{r.pic}}" style="width:48px;height:48px;object-fit:contain">{% endif %}<div style="flex:1;min-width:0"><a href="/c/{{r.id}}">{{r.name}}</a>　{{raw or '未設定'}}{% if n is not none %}<div style="height:12px;background:#eee;border-radius:6px"><div style="height:12px;background:#a58bce;border-radius:6px;width:{{100*n/maximum}}%"></div></div>{% endif %}</div></div>{% else %}<p>キャラクターがいません。</p>{% endfor %}</div>{% else %}{% for name,rs in groups.items() %}<div class="panel"><h2>{{name}}（{{rs|length}}人）</h2><div class="grid">{% for r in rs %}<a class="tile" href="/c/{{r.id}}">{% if r.pic %}<img class="portrait" loading="lazy" src="/pic/{{r.pic}}">{% else %}<div class="placeholder">画像未登録</div>{% endif %}<div>{{r.name}}</div></a>{% endfor %}</div></div>{% else %}<p>キャラクターがいません。</p>{% endfor %}{% endif %}'''
 # Additional creative tools
 @app.route('/tools/<kind>',methods=['GET','POST'])
 def creative(kind):
+ if kind in ('age','species','ability','height'): return comparison(kind)
  if kind=='relations': return relation_maps()
  if kind=='family': return redirect('/tools/relations')
  if kind in ('timeline','rank','favorites'): return redirect('/')
