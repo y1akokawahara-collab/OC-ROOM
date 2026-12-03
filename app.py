@@ -374,6 +374,7 @@ COMPARE='''<a href="/">← 図鑑</a><h1>{{label}}</h1>{% if numeric %}<form cla
 def creative(kind):
  if kind in dict(MENU_ITEMS) and kind not in menu_enabled() and not admin(): abort(404)
  if kind in ('age','species','ability','height','club','class','birthday','gender'): return comparison(kind)
+ if kind in ('gacha','quiz','vote','calendar','items','jobs','shuffle'): return extra_tool(kind)
  if kind=='prompt': return prompt_tool()
  if kind=='relations': return relation_maps()
  if kind=='family': return redirect('/tools/relations')
@@ -463,5 +464,123 @@ RELATION_MAPS='''<a href="/">← 図鑑</a><h1>相関図</h1><div class="grid">{
 @app.errorhandler(404)
 def missing(e):
  return page('<div class="panel"><h1>ページが見つかりません</h1><p>キャラクターが削除されたか、非公開になっている可能性があります。管理者の場合はログインを確認してください。</p>{% if room %}<a class="btn" href="/">図鑑へ戻る</a> <a href="/login">管理者ログイン</a>{% endif %} <a href="{{site_home}}">ホーム</a></div>'),404
+import random, calendar, datetime
+NEW_MENU=[('quiz','クイズ'),('vote','人気投票'),('calendar','誕生日カレンダー'),('items','武器・アイテム'),('jobs','職業・自由分類'),('shuffle','ランダム組み合わせ')]
+MENU_ITEMS.extend(NEW_MENU)
+OLD_MENU=menu_enabled
+def menu_enabled():
+ values=OLD_MENU()
+ if getattr(ctx,'room',None):
+  with db() as c:
+   if not c.execute("SELECT 1 FROM meta WHERE k='v55:menu'").fetchone():
+    values=list(dict.fromkeys(values+[k for k,v in NEW_MENU])); c.execute("INSERT OR REPLACE INTO meta VALUES('menu:enabled',?)",(json.dumps(values),)); c.execute("INSERT INTO meta VALUES('v55:menu','1')")
+ return values
+
+def extra_rows(c):
+ return c.execute('SELECT *, (SELECT min(id) FROM pics WHERE cid=chars.id) pic FROM chars WHERE public=1 OR ? ORDER BY id',(int(admin()),)).fetchall()
+def extra_meta(c,k,default):
+ r=c.execute('SELECT v FROM meta WHERE k=?',(k,)).fetchone(); return json.loads(r[0]) if r else default
+def extra_save(c,k,v): c.execute('INSERT OR REPLACE INTO meta VALUES(?,?)',(k,json.dumps(v,ensure_ascii=False)))
+def extra_tables(c):
+ c.executescript('CREATE TABLE IF NOT EXISTS extra_images(id INTEGER PRIMARY KEY AUTOINCREMENT,kind TEXT,ref TEXT,title TEXT,data BLOB,enabled INTEGER DEFAULT 1); CREATE TABLE IF NOT EXISTS extra_votes(event TEXT,voter TEXT,cid INTEGER, UNIQUE(event,voter,cid));')
+def extra_image(file):
+ try:
+  with Image.open(file.stream) as im:
+   im.thumbnail((1600,1600)); b=io.BytesIO(); im.convert('RGB').save(b,'JPEG',quality=88); return b.getvalue()
+ except (OSError,ValueError,Image.DecompressionBombError): abort(400)
+@app.get('/extra-image/<int:id>')
+def extra_image_view(id):
+ with db() as c:
+  extra_tables(c); r=c.execute('SELECT * FROM extra_images WHERE id=?',(id,)).fetchone()
+  if not r: abort(404)
+  if r['kind']=='gacha': get(c,int(r['ref']));
+  elif not any(x['id']==r['ref'] and (admin() or not x.get('private')) for x in extra_meta(c,'v55:items',[])): abort(404)
+  if not r['enabled'] and not admin(): abort(404)
+  return send_file(io.BytesIO(r['data']),mimetype='image/jpeg')
+EXTRA_HEAD='<a href="/">← 図鑑</a><h1>{{label}}</h1>'
+EXTRA_CARDS='''{% macro cards(rows) %}<div class="grid">{% for r in rows %}<a class="tile" href="/c/{{r.id}}">{% if r.pic %}<img class="portrait" src="/pic/{{r.pic}}" loading="lazy">{% else %}<div class="placeholder">画像なし</div>{% endif %}<div>{{r.name}}</div></a>{% endfor %}</div>{% endmacro %}'''
+EXTRA_GROUP='''<label>グループ（複数選択可・未選択は全体）</label><div class="memberpick">{% for g in groups %}<label><input type="checkbox" class="gf" value="{{g}}">{{g}}</label>{% endfor %}</div>'''
+EXTRA_JS='''<script>const pool={{data|tojson}},prefix={{('/room/'+room)|tojson}};const $=s=>document.querySelector(s);function eligible(){let g=[...document.querySelectorAll('.gf:checked')].map(x=>x.value);return pool.filter(x=>!g.length||x.groups.some(y=>g.includes(y)))}function pick(a){return a[Math.floor(Math.random()*a.length)]}function mix(a){a=[...a];for(let i=a.length-1;i>0;i--){let j=Math.floor(Math.random()*(i+1));[a[i],a[j]]=[a[j],a[i]]}return a}function card(r,img,title){let a=document.createElement('a');a.className='tile';a.href=prefix+'/c/'+r.id;if(img||r.pic){let p=document.createElement('img');p.className='portrait';p.src=prefix+(img||'/pic/'+r.pic);a.append(p)}let d=document.createElement('div');d.textContent=r.name+(title?' / '+title:'');a.append(d);return a}</script>'''
+def extra_tool(kind):
+ with db() as c:
+  extra_tables(c); rows=extra_rows(c); byid={str(r['id']):r for r in rows}; custom=search_groups(c,rows)
+  data=[dict(id=r['id'],name=r['name'],pic=r['pic'],fields=json.loads(r['fields']),groups=list(dict.fromkeys(([r['grp']] if r['grp'] else [])+[x['title'] for x in custom.values() if str(r['id']) in x.get('members',[])]))) for r in rows]
+  groups=sorted({g for r in data for g in r['groups']}); label=dict(MENU_ITEMS)[kind]; key='v55:'+kind
+  if kind=='gacha':
+   if request.method=='POST':
+    guard(); cid=request.form.get('cid',''); action=request.form.get('act');
+    if action in ('delete','toggle'):
+     c.execute(('DELETE FROM extra_images' if action=='delete' else 'UPDATE extra_images SET enabled=1-enabled')+" WHERE kind='gacha' AND id=?",(request.form.get('image'),))
+    elif cid in byid:
+     if action=='normal': extra_save(c,'v55:normal:'+cid,'normal' in request.form)
+     elif request.files.get('image') and request.files['image'].filename: c.execute("INSERT INTO extra_images(kind,ref,title,data) VALUES('gacha',?,?,?)",(cid,request.form.get('title',''),extra_image(request.files['image'])))
+    return redirect('/tools/gacha')
+   images=c.execute("SELECT id,ref,title,enabled FROM extra_images WHERE kind='gacha'").fetchall()
+   for r in data:
+    r['draw']=[{'url':'/extra-image/'+str(x['id']),'title':x['title']} for x in images if x['ref']==str(r['id']) and x['enabled']]
+    if r['pic'] and (extra_meta(c,'v55:normal:'+str(r['id']),True) or not r['draw']): r['draw'].append({'url':'/pic/'+str(r['pic']),'title':''})
+   return page(EXTRA_HEAD+GACHA55+EXTRA_JS+GACHA_JS,**locals())
+  if kind in ('quiz','shuffle'): return page(EXTRA_HEAD+EXTRA_GROUP+(QUIZ55 if kind=='quiz' else SHUFFLE55)+EXTRA_JS+(QUIZ_JS if kind=='quiz' else SHUFFLE_JS),**locals())
+  if kind=='calendar':
+   import unicodedata
+   month=max(1,min(12,request.args.get('month',datetime.date.today().month,type=int))); days={}
+   group=request.args.get('group','')
+   for r in data:
+    if group and group not in r['groups']: continue
+    f=r['fields']; v=unicodedata.normalize('NFKC',str(f.get('誕生日',''))); m=re.search(r'(\d{1,2})\s*月\s*(\d{1,2})\s*日',v) or re.fullmatch(r'(?:\d{4}[-/])?(\d{1,2})[-/](\d{1,2})(?: .*?)?',v)
+    if m: a,b=map(int,m.groups())
+    else:
+     try: a=int(str(f.get('誕生月','')).replace('月','')); b=int(v.replace('日',''))
+     except ValueError: continue
+    if a==month and 1<=b<=calendar.monthrange(2024,month)[1]: days.setdefault(b,[]).append(byid[str(r['id'])])
+   total=calendar.monthrange(2024,month)[1]; return page(EXTRA_HEAD+EXTRA_CARDS+CAL55,**locals())
+  if kind=='jobs':
+   fields=extra_meta(c,key,['職業','役職','趣味','一人称','髪色','瞳色','出身地']); field=request.args.get('field','職業')
+   if request.method=='POST':
+    guard(); fields=list(dict.fromkeys(x.strip() for x in request.form.get('fields','').splitlines() if x.strip())); extra_save(c,key,fields); return redirect('/tools/jobs')
+   buckets={}
+   for r in data:
+    for v in re.split(r'[,、／/\n]+',str(r['fields'].get(field,''))):
+     if v.strip(): buckets.setdefault(v.strip(),[]).append(byid[str(r['id'])])
+   return page(EXTRA_HEAD+EXTRA_CARDS+JOBS55,**locals())
+  if kind=='items':
+   items=extra_meta(c,key,[])
+   if request.method=='POST':
+    guard(); ident=request.form.get('id') or secrets.token_hex(8); old=next((x for x in items if x['id']==ident),None)
+    if request.form.get('act')=='delete': items=[x for x in items if x['id']!=ident]; c.execute("DELETE FROM extra_images WHERE kind='items' AND ref=?",(ident,))
+    else:
+     x={k:request.form.get(k,'') for k in ('title','category','body','maker','world','history','custom')}; x.update(id=ident,owners=[v for v in request.form.getlist('owners') if v in byid],private='private' in request.form)
+     if not x['title'].strip(): abort(400)
+     if old: items[items.index(old)]=x
+     else: items.append(x)
+     for file in request.files.getlist('images'):
+      if file.filename: c.execute("INSERT INTO extra_images(kind,ref,title,data) VALUES('items',?,'',?)",(ident,extra_image(file)))
+    extra_save(c,key,items); return redirect('/tools/items')
+   items=[x for x in items if admin() or not x.get('private')]; images=c.execute("SELECT id,ref FROM extra_images WHERE kind='items'").fetchall(); edit=next((x for x in items if x['id']==request.args.get('edit')),{}); return page(EXTRA_HEAD+ITEM55,**locals())
+  if kind=='vote':
+   events=extra_meta(c,key,[]); eid=request.args.get('event',''); event=next((x for x in events if x['id']==eid),events[-1] if events else None); today=datetime.date.today().isoformat()
+   if request.method=='POST':
+    if not hmac.compare_digest(session.get('csrf','!'),request.form.get('csrf','')): abort(403)
+    if request.form.get('act')=='create':
+     guard(); events.append(dict(id=secrets.token_hex(8),title=request.form.get('title',''),start=request.form.get('start',''),end=request.form.get('end',''),group=request.form.get('group',''),limit=max(1,min(20,request.form.get('limit',1,type=int))),live='live' in request.form)); extra_save(c,key,events)
+    elif event and (not event['start'] or today>=event['start']) and (not event['end'] or today<=event['end']):
+     cid=request.form.get('cid',''); voter=request.cookies.get('oc_voter') or secrets.token_hex(24)
+     if not any(str(r['id'])==cid and (not event['group'] or event['group'] in r['groups']) and byid[cid]['public'] for r in data): abort(400)
+     c.execute('BEGIN IMMEDIATE'); n=c.execute('SELECT count(*) FROM extra_votes WHERE event=? AND voter=?',(event['id'],voter)).fetchone()[0]
+     if n<event['limit']: c.execute('INSERT OR IGNORE INTO extra_votes VALUES(?,?,?)',(event['id'],voter,int(cid)))
+     response=redirect('/tools/vote?event='+event['id']); response.set_cookie('oc_voter',voter,max_age=31536000,httponly=True,samesite='Lax',secure=app.config['SESSION_COOKIE_SECURE']); return response
+    return redirect('/tools/vote')
+   candidates=[byid[str(r['id'])] for r in data if event and byid[str(r['id'])]['public'] and (not event['group'] or event['group'] in r['groups'])]; counts=dict(c.execute('SELECT cid,count(*) FROM extra_votes WHERE event=? GROUP BY cid',(event['id'] if event else '',)).fetchall()); candidates.sort(key=lambda r:-counts.get(r['id'],0)); active=event and (not event['start'] or today>=event['start']) and (not event['end'] or today<=event['end']); return page(EXTRA_HEAD+VOTE55,**locals())
+GACHA55='''<div class="panel">'''+EXTRA_GROUP+'''<label>魔法陣の色</label><input id="magiccolor" type="color" value="#b68cff"><label><input id="sound" type="checkbox">効果音</label><button onclick="draw(1)">1回召喚</button> <button onclick="draw(10)">10連召喚</button> <button onclick="skip=true">演出スキップ</button><div id="magic" hidden><div class="circle">✧</div></div><div id="result" class="grid" style="grid-template-columns:repeat(2,minmax(0,1fr))"></div></div><style>#magic{background:#171126;padding:30px;text-align:center;overflow:hidden}.circle{margin:auto;width:160px;height:160px;border:5px double currentColor;outline:2px dashed currentColor;outline-offset:8px;border-radius:50%;display:grid;place-items:center;font-size:100px;animation:spin 1s linear infinite;box-shadow:0 0 35px currentColor}@keyframes spin{to{transform:rotate(360deg)}}@media(prefers-reduced-motion:reduce){.circle{animation:none}}</style>{% if admin %}<form class="panel" method="post" enctype="multipart/form-data"><input type="hidden" name="csrf" value="{{csrf}}"><h2>ガチャ専用画像</h2><select name="cid">{% for r in rows %}<option value="{{r.id}}">{{r.name}}</option>{% endfor %}</select><label>衣装名</label><input name="title"><input type="file" name="image" accept="image/*"><button name="act" value="add">画像追加</button><label><input type="checkbox" name="normal" checked>通常画像も抽選対象にする</label><button name="act" value="normal">通常画像設定を保存</button></form>{% for x in images if x.ref in byid %}<form class="panel" method="post"><input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="image" value="{{x.id}}"><img src="/extra-image/{{x.id}}" width="80">{{byid[x.ref].name}} / {{x.title}} / {{'有効' if x.enabled else '無効'}} <button name="act" value="toggle">切替</button> <button name="act" value="delete">削除</button></form>{% endfor %}{% endif %}'''
+GACHA_JS='''<script>let skip=false,busy=false;async function draw(n){if(busy)return;let p=eligible().filter(r=>r.draw.length);if(!p.length){alert('抽選可能な画像がありません');return}busy=true;skip=false;$('#result').replaceChildren();$('#magic').hidden=false;$('#magic').style.color=$('#magiccolor').value;try{if($('#sound').checked){let a=new (window.AudioContext||window.webkitAudioContext)(),o=a.createOscillator(),g=a.createGain();o.connect(g);g.connect(a.destination);g.gain.value=.06;o.frequency.value=660;o.start();o.stop(a.currentTime+.25);o.onended=()=>a.close()}await new Promise(r=>setTimeout(r,skip?0:700));$('#magic').hidden=true;for(let i=0;i<n;i++){let r=pick(p),x=pick(r.draw);$('#result').append(card(r,x.url,x.title));if(!skip)await new Promise(r=>setTimeout(r,180))}}finally{busy=false;$('#magic').hidden=true}}</script>'''
+SHUFFLE55='''<div class="panel"><label>人数（2〜20）</label><input id="num" type="number" min="2" max="20" value="2"><label>モード</label><select id="mode"><option>完全ランダム</option><option>ペア</option><option>チーム分け</option><option>クロスオーバー</option><option>対戦</option><option>指名＋ランダム</option></select><label>条件（性別・種族・職業・能力など）</label><input id="filter"><button onclick="roll()">抽選・再抽選</button><p id="msg"></p><div class="grid" id="result"></div></div>'''
+SHUFFLE_JS='''<script>let chosen=[],locked=new Set();function roll(){let n=Math.max(2,Math.min(20,Number($('#num').value)||2)),mode=$('#mode').value;if(mode==='対戦')n=2;let f=$('#filter').value.trim(),p=mix(eligible().filter(r=>!f||Object.values(r.fields).some(v=>String(v).includes(f))));let keep=chosen.filter((r,i)=>locked.has(i)&&p.some(x=>x.id===r.id)).slice(0,n);p=p.filter(r=>!keep.some(x=>x.id===r.id));let next=[...keep];for(let r of p){if(next.length>=n)break;if(mode==='クロスオーバー'&&next.some(x=>x.groups.some(g=>r.groups.includes(g))))continue;next.push(r)}if(next.length<n){$('#msg').textContent='条件に合う人数が不足しています';return}chosen=next;locked=new Set(keep.map((_,i)=>i));$('#msg').textContent=mode==='対戦'?'VS':'';$('#result').replaceChildren();chosen.forEach((r,i)=>{let d=document.createElement('div');if(mode==='ペア'||mode==='チーム分け'){let t=document.createElement('p');t.textContent=(mode==='ペア'?'ペア ':'チーム ')+(mode==='ペア'?Math.floor(i/2)+1:i%2+1);d.append(t)}d.append(card(r));let b=document.createElement('button');b.textContent=locked.has(i)?'固定中':'固定';b.onclick=()=>{if(locked.has(i))locked.delete(i);else locked.add(i);b.textContent=locked.has(i)?'固定中':'固定'};d.append(b);$('#result').append(d)})}</script>'''
+QUIZ55='''<div class="panel"><label>問題数</label><select id="num"><option>5</option><option>10</option><option>20</option></select><label>問題タイプ</label><select id="type"><option>ランダム</option><option>画像→名前</option><option>名前→画像</option><option>身長</option><option>年齢</option><option>能力</option><option>所属</option></select><button onclick="start()">開始</button><div id="question"></div><div id="answers" class="grid"></div><p id="score"></p><button id="next" hidden onclick="show()">次へ</button><div id="miss" class="grid"></div></div>'''
+QUIZ_JS='''<script>let qs=[],i=0,score=0,miss=[];function start(){let p=eligible(),types=['画像→名前','名前→画像','身長','年齢','能力','所属'];qs=[];i=score=0;miss=[];$('#miss').replaceChildren();for(let r of p)for(let t of types){if($('#type').value!=='ランダム'&&$('#type').value!==t)continue;let image=t.includes('画像'),val=x=>t==='画像→名前'?x.name:t==='名前→画像'?x.pic:t==='所属'?x.groups.join(' / '):x.fields[t];let v=val(r);if(!v||(image&&!r.pic)||p.filter(x=>val(x)===v).length!==1&&image)continue;let seen=new Set([v]),wrong=[];for(let x of mix(p)){let a=val(x);if(a&&!seen.has(a)&&(!image||x.pic)){seen.add(a);wrong.push(x)}}if(wrong.length>=3)qs.push({r,t,v,opts:mix([r,...wrong.slice(0,3)]),val})}qs=mix(qs).slice(0,Number($('#num').value));show()}function show(){$('#next').hidden=true;$('#answers').replaceChildren();$('#question').replaceChildren();if(i>=qs.length){$('#score').textContent=qs.length?score+' / '+qs.length+' 正解':'問題を作れるデータが不足しています';miss.forEach(r=>$('#miss').append(card(r)));return}let q=qs[i++],h=document.createElement('h2');h.textContent=q.t==='画像→名前'?'このキャラは誰？':q.r.name+' の'+q.t+'は？';$('#question').append(h);if(q.t==='画像→名前'){let im=document.createElement('img');im.src=prefix+'/pic/'+q.r.pic;im.style.maxHeight='220px';$('#question').append(im)}for(let r of q.opts){let b=document.createElement('button');if(q.t==='名前→画像'){let im=document.createElement('img');im.src=prefix+'/pic/'+r.pic;im.style.width='100%';b.append(im)}else b.textContent=q.val(r);b.onclick=()=>{let ok=r.id===q.r.id;if(ok)score++;else miss.push(q.r);$('#score').textContent=ok?'正解！':'不正解：'+(q.t==='名前→画像'?q.r.name:q.v);[...$('#answers').children].forEach(x=>x.disabled=true);$('#next').hidden=false};$('#answers').append(b)}}</script>'''
+CAL55='''<form class="panel"><select name="month" onchange="this.form.submit()">{% for m in range(1,13) %}<option value="{{m}}" {% if m==month %}selected{% endif %}>{{m}}月</option>{% endfor %}</select><select name="group" onchange="this.form.submit()"><option value="">全体</option>{% for g in groups %}<option {% if g==group %}selected{% endif %}>{{g}}</option>{% endfor %}</select></form><div class="grid" style="grid-template-columns:repeat(4,minmax(0,1fr))">{% for d in range(1,total+1) %}<a class="tile" href="#day{{d}}"><div>{{d}}日</div>{% for r in days.get(d,[]) %}{% if r.pic %}<img src="/pic/{{r.pic}}" style="width:35px;height:35px;border-radius:50%;object-fit:cover">{% else %}<small>{{r.name}}</small>{% endif %}{% endfor %}</a>{% endfor %}</div>{% for d,rs in days|dictsort %}<section class="panel" id="day{{d}}"><h2>{{month}}月{{d}}日</h2>{{cards(rs)}}</section>{% endfor %}'''
+JOBS55='''<form class="panel"><select name="field" onchange="this.form.submit()">{% for f in fields %}<option {% if f==field %}selected{% endif %}>{{f}}</option>{% endfor %}</select></form>{% for v,rs in buckets|dictsort %}<section class="panel"><h2>{{v}}（{{rs|length}}人）</h2>{{cards(rs)}}</section>{% else %}<p>該当するプロフィール項目がありません。</p>{% endfor %}{% if admin %}<form class="panel" method="post"><input type="hidden" name="csrf" value="{{csrf}}"><label>分類するプロフィール項目（1行1項目）</label><textarea name="fields">{{fields|join('\n')}}</textarea><button>保存</button></form>{% endif %}'''
+ITEM55='''{% for x in items %}<section class="panel"><h2>{{x.title}}</h2><p>{{x.category}} / {{x.world}}</p><div class="gallery">{% for im in images if im.ref==x.id %}<img src="/extra-image/{{im.id}}" style="max-height:220px">{% endfor %}</div><p style="white-space:pre-wrap">{{x.body}}</p><p>{{x.history}}</p><p>{{x.custom}}</p><p>製作者：{% if x.maker in byid %}<a href="/c/{{x.maker}}">{{byid[x.maker].name}}</a>{% endif %}</p><p>所有者：{% for id in x.owners if id in byid %}<a href="/c/{{id}}">{{byid[id].name}}</a> {% endfor %}</p>{% if admin %}<a href="?edit={{x.id}}#edit">編集</a><form method="post"><input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="id" value="{{x.id}}"><button name="act" value="delete" onclick="return confirm('削除しますか？')">削除</button></form>{% endif %}</section>{% endfor %}{% if admin %}<form id="edit" class="panel" method="post" enctype="multipart/form-data"><input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="id" value="{{edit.get('id','')}}">{% for k,l in [('title','名称'),('category','分類'),('world','所属世界'),('body','能力・説明'),('history','来歴'),('custom','自由項目')] %}<label>{{l}}</label><textarea name="{{k}}">{{edit.get(k,'')}}</textarea>{% endfor %}<label>製作者</label><select name="maker"><option value="">未設定</option>{% for r in rows %}<option value="{{r.id}}" {% if r.id|string==edit.get('maker') %}selected{% endif %}>{{r.name}}</option>{% endfor %}</select><label>所有者</label><div class="memberpick">{% for r in rows %}<label><input type="checkbox" name="owners" value="{{r.id}}" {% if r.id|string in edit.get('owners',[]) %}checked{% endif %}>{{r.name}}</label>{% endfor %}</div><input type="file" name="images" multiple accept="image/*"><label><input type="checkbox" name="private" {% if edit.get('private') %}checked{% endif %}>非公開</label><button>保存</button></form>{% endif %}'''
+VOTE55='''{% for e in events %}<a class="btn" href="?event={{e.id}}">{{e.title}}</a> {% endfor %}{% if event %}<h2>{{event.title}}</h2><p>{{event.start}} 〜 {{event.end}} / 最大{{event.limit}}人に投票</p><div class="grid">{% for r in candidates %}<div class="tile">{% if r.pic %}<img class="portrait" src="/pic/{{r.pic}}">{% endif %}<div><a href="/c/{{r.id}}">{{r.name}}</a>{% if event.live or (event.end and today>event.end) or admin %}<p>{{counts.get(r.id,0)}}票</p>{% endif %}{% if active %}<form method="post"><input type="hidden" name="csrf" value="{{csrf}}"><button name="cid" value="{{r.id}}">投票</button></form>{% endif %}</div></div>{% endfor %}</div>{% endif %}{% if admin %}<form class="panel" method="post"><input type="hidden" name="csrf" value="{{csrf}}"><label>イベント名</label><input name="title" required><label>開始日</label><input type="date" name="start"><label>終了日</label><input type="date" name="end"><label>グループ</label><select name="group"><option value="">全体</option>{% for g in groups %}<option>{{g}}</option>{% endfor %}</select><label>投票可能人数</label><input type="number" name="limit" min="1" max="20" value="1"><label><input type="checkbox" name="live" checked>途中結果公開</label><button name="act" value="create">開催</button></form>{% endif %}'''
+
 if __name__=='__main__': app.run(port=8000)
 
