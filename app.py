@@ -254,7 +254,7 @@ def manage():
   finally{busy=false;button.disabled=false;picker.disabled=false;}
  });
 })();
-</script><p class="muted">名前・読み・種族で照合します。重複名は安全のため更新を中止します。</p></div><div class="panel"><form action="/new" method="post"><input type="hidden" name="csrf" value="{{csrf}}"><input name="name" placeholder="新しいキャラクター名" required><p><button>キャラクター追加</button></p></form><a href="/export">Excel書き出し</a>　<a href="/backup">直前のバックアップ取得</a></div>''',listed=listed)
+</script><p class="muted">名前・読み・種族で照合します。同名キャラは設定が完全一致する場合のみ照合し、曖昧な場合は保留します。</p></div><div class="panel"><form action="/new" method="post"><input type="hidden" name="csrf" value="{{csrf}}"><input name="name" placeholder="新しいキャラクター名" required><p><button>キャラクター追加</button></p></form><a href="/export">Excel書き出し</a>　<a href="/backup">直前のバックアップ取得</a></div>''',listed=listed)
 @app.post('/listing')
 def listing():
  guard()
@@ -296,32 +296,49 @@ def imp():
  except ValueError as e: flash('Excelの取り込みを中止しました: '+str(e)[:500]); return done('/manage')
  except Exception as e:
   app.logger.exception('Excel import failed'); flash('Excel解析エラー（'+type(e).__name__+'）: '+'詳細はサーバーログを確認してください。'); return done('/manage')
- mode=request.form.get('mode'); names=[(n,f.get('読み',''),f.get('種族','')) for n,f,g in rows]
- if not rows or len(set(names))!=len(names) or (mode=='replace' and 'confirm' not in request.form): flash('空のファイル、重複名、または削除未承認のため中止しました。'); return done('/manage')
+ mode=request.form.get('mode') or 'update'
+ def key(n,f): return (n,lookup(f,'読み'),lookup(f,'種族'))
+ if not rows: flash('キャラクターの行がありません。'); return done('/manage')
+ if mode=='replace' and 'confirm' not in request.form: flash('全件入れ替えには削除の承認が必要です。'); return done('/manage')
+ from collections import Counter, defaultdict
+ counts=Counter(key(n,f) for n,f,g in rows); held=[]; processed=0
  try:
   with db() as c:
-   old=c.execute('SELECT * FROM chars').fetchall(); mapping={(r['name'],json.loads(r['fields']).get('読み',''),json.loads(r['fields']).get('種族','')):r for r in old}
-   if len(mapping)!=len(old): flash('既存データに同一の照合キーがあります。'); return done('/manage')
-   with sqlite3.connect(roomroot()/'backup.sqlite') as b: c.backup(b)
+   old=c.execute('SELECT * FROM chars ORDER BY id').fetchall(); mapping=defaultdict(list)
+   for r in old: mapping[key(r['name'],json.loads(r['fields']))].append(r)
+   plan=[]; used=set()
    for n,f,g in rows:
-    r=mapping.get((n,f.get('読み',''),f.get('種族','')))
-    if not r: c.execute('INSERT INTO chars(name,fields,grp) VALUES(?,?,?)',(n,json.dumps(f,ensure_ascii=False),g)); continue
+    k=key(n,f); candidates=mapping[k]; r=None
+    if candidates:
+     if len(candidates)==1 and counts[k]==1: r=candidates[0]
+     else:
+      exact=[x for x in candidates if json.loads(x['fields'])==f and x['id'] not in used]
+      if len(exact)==1: r=exact[0]
+      else: held.append(n); continue
+     if r['id'] in used: held.append(n); continue
+     used.add(r['id'])
+    plan.append((n,f,g,r))
+   if mode=='replace' and held: flash('同名キャラの照合が曖昧なため全件入れ替えを中止しました: '+ '、'.join(dict.fromkeys(held))[:300]); return done('/manage')
+   with sqlite3.connect(roomroot()/'backup.sqlite') as b: c.backup(b)
+   for n,f,g,r in plan:
+    if not r: c.execute('INSERT INTO chars(name,fields,grp) VALUES(?,?,?)',(n,json.dumps(f,ensure_ascii=False),g)); processed+=1; continue
     if mode=='new': continue
     if mode!='replace': f={**json.loads(r['fields']),**f}
     if 'keep' in request.form:
-     prev=json.loads(r['fields']); edited=json.loads(r['edited']);
+     prev=json.loads(r['fields']); edited=json.loads(r['edited'])
      for k in edited:
       if k in prev: f[k]=prev[k]
       else: f.pop(k,None)
-    c.execute('UPDATE chars SET fields=?,grp=?,edited=? WHERE id=?',(json.dumps(f,ensure_ascii=False),g,r['edited'] if 'keep' in request.form else '[]',r['id']))
+    c.execute('UPDATE chars SET fields=?,grp=?,edited=? WHERE id=?',(json.dumps(f,ensure_ascii=False),g or (r['grp'] if mode!='replace' else ''),r['edited'] if 'keep' in request.form else '[]',r['id']))
     if 'images' not in request.form: c.execute('DELETE FROM pics WHERE cid=?',(r['id'],))
     if 'weights' not in request.form: c.execute('UPDATE chars SET auto=1,weight="" WHERE id=?',(r['id'],))
+    processed+=1
    if mode=='replace':
-    for n,r in mapping.items():
-     if n not in names: c.execute('DELETE FROM pics WHERE cid=?',(r['id'],)); c.execute('DELETE FROM chars WHERE id=?',(r['id'],))
+    for r in old:
+     if r['id'] not in used: c.execute('DELETE FROM pics WHERE cid=?',(r['id'],)); c.execute('DELETE FROM chars WHERE id=?',(r['id'],))
  except Exception as e:
   app.logger.exception('Excel database import failed'); flash('保存処理に失敗しました（'+type(e).__name__+'）。変更は取り消されました。'); return done('/manage')
- flash(f'{len(rows)} 件のExcelデータを処理しました。'); return done('/')
+ flash(f'{processed} 件のExcelデータを処理しました。'+(f' 照合保留 {len(held)} 件: '+ '、'.join(dict.fromkeys(held))[:300] if held else '')); return done('/manage' if held else '/')
 @app.route('/backup')
 def backup():
  guard(); p=roomroot()/'backup.sqlite'
