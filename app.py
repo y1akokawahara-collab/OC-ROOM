@@ -1,7 +1,7 @@
 from urllib.parse import urlencode
 import os, sqlite3, json, secrets, io, re, hmac
 from pathlib import Path
-from flask import Flask, request, session, redirect, url_for, render_template_string, abort, send_file, flash, g as ctx
+from flask import jsonify, Flask, request, session, redirect, url_for, render_template_string, abort, send_file, flash, g as ctx
 from openpyxl import load_workbook, Workbook
 from PIL import Image
 from werkzeug.security import check_password_hash, generate_password_hash
@@ -182,7 +182,30 @@ def logout(): guard(); session.clear(); return redirect('/')
 def manage():
  guard()
  with accounts() as c: listed=c.execute('SELECT listed FROM accounts WHERE slug=?',(ctx.room,)).fetchone()[0]
- return page('''<h1>管理メニュー</h1><div class="panel"><h2>メニュー表示設定</h2><form method="post" action="/menu-settings"><input type="hidden" name="csrf" value="{{csrf}}">{% for key,label in menu_items %}<label><input type="checkbox" name="enabled" value="{{key}}" {% if key in menu_enabled %}checked{% endif %}> {{label}}</label>{% endfor %}<p class="muted">非表示にしてもデータは削除されません。</p><button>適用して図鑑へ戻る</button></form></div><div class="panel"><h2>背景カスタマイズ</h2><form method="post" action="/theme" enctype="multipart/form-data"><input type="hidden" name="csrf" value="{{csrf}}"><label>背景色</label><input type="color" name="color" value="{{theme_color}}"><label>背景画像（任意）</label><input type="file" name="background" accept="image/*"><label><input type="checkbox" name="remove_image"> 現在の背景画像を解除</label><p><button>背景を適用</button></p></form></div><div class="panel"><h2>ホームへの掲載設定</h2><form method="post" action="/listing"><input type="hidden" name="csrf" value="{{csrf}}"><label><input type="checkbox" name="listed" {% if listed %}checked{% endif %}> 他の人がホームで検索できるようにする</label><p class="muted">掲載を解除してもURLを知っている人は公開キャラを閲覧できます。</p><button>{{ '適用してグループへ戻る' if request.args.get('from_group','').isdigit() else '適用して図鑑へ戻る' }}</button></form></div><div class="panel"><h2>Excelの再読み込み</h2><form action="/import" method="post" enctype="multipart/form-data"><input type="hidden" name="csrf" value="{{csrf}}"><input type="file" name="file" accept=".xlsx" required><label>読み込み方法</label><select name="mode"><option value="merge">既存更新・新規追加</option><option value="new">新規のみ</option><option value="replace">全件入れ替え</option></select><label><input type="checkbox" name="keep" checked> 手動編集した設定を優先</label><label><input type="checkbox" name="images" checked> 既存画像を保持</label><label><input type="checkbox" name="weights" checked> 体重設定を保持</label><label><input type="checkbox" name="confirm"> 全件入れ替えの場合、削除を承認</label><p><button>読み込む</button></p></form><p class="muted">名前・読み・種族で照合します。重複名は安全のため更新を中止します。</p></div><div class="panel"><form action="/new" method="post"><input type="hidden" name="csrf" value="{{csrf}}"><input name="name" placeholder="新しいキャラクター名" required><p><button>キャラクター追加</button></p></form><a href="/export">Excel書き出し</a>　<a href="/backup">直前のバックアップ取得</a></div>''',listed=listed)
+ return page('''<h1>管理メニュー</h1><div class="panel"><h2>メニュー表示設定</h2><form method="post" action="/menu-settings"><input type="hidden" name="csrf" value="{{csrf}}">{% for key,label in menu_items %}<label><input type="checkbox" name="enabled" value="{{key}}" {% if key in menu_enabled %}checked{% endif %}> {{label}}</label>{% endfor %}<p class="muted">非表示にしてもデータは削除されません。</p><button>適用して図鑑へ戻る</button></form></div><div class="panel"><h2>背景カスタマイズ</h2><form method="post" action="/theme" enctype="multipart/form-data"><input type="hidden" name="csrf" value="{{csrf}}"><label>背景色</label><input type="color" name="color" value="{{theme_color}}"><label>背景画像（任意）</label><input type="file" name="background" accept="image/*"><label><input type="checkbox" name="remove_image"> 現在の背景画像を解除</label><p><button>背景を適用</button></p></form></div><div class="panel"><h2>ホームへの掲載設定</h2><form method="post" action="/listing"><input type="hidden" name="csrf" value="{{csrf}}"><label><input type="checkbox" name="listed" {% if listed %}checked{% endif %}> 他の人がホームで検索できるようにする</label><p class="muted">掲載を解除してもURLを知っている人は公開キャラを閲覧できます。</p><button>{{ '適用してグループへ戻る' if request.args.get('from_group','').isdigit() else '適用して図鑑へ戻る' }}</button></form></div><div class="panel"><h2>Excelの再読み込み</h2><form id="excel-import" action="/import" method="post" enctype="multipart/form-data"><input type="hidden" name="csrf" value="{{csrf}}"><input type="file" name="file" required><p id="excel-status" class="muted" role="status" aria-live="polite">.xlsx ファイルを選択してください。</p><label>読み込み方法</label><select name="mode"><option value="merge">既存更新・新規追加</option><option value="new">新規のみ</option><option value="replace">全件入れ替え</option></select><label><input type="checkbox" name="keep" checked> 手動編集した設定を優先</label><label><input type="checkbox" name="images" checked> 既存画像を保持</label><label><input type="checkbox" name="weights" checked> 体重設定を保持</label><label><input type="checkbox" name="confirm"> 全件入れ替えの場合、削除を承認</label><p><button>読み込む</button></p></form><script>
+(function(){
+ const form=document.getElementById('excel-import'), picker=form.elements.file, status=document.getElementById('excel-status'), button=form.querySelector('button');
+ let prepared=null, generation=0, busy=false;
+ const read=file=>new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(reader.result);reader.onerror=()=>reject(reader.error);reader.onabort=()=>reject(new Error('cancelled'));reader.readAsArrayBuffer(file)});
+ picker.addEventListener('change',async()=>{
+  const current=++generation; prepared=null; button.disabled=true;
+  const file=picker.files[0]; if(!file){status.textContent='Excelファイルを選択してください。';return;}
+  if(!/\.xlsx$/i.test(file.name)||!file.size||file.size>29*1024*1024){status.textContent='29MB以下の .xlsx ファイルを選択してください。';return;}
+  status.textContent='ファイルを準備しています…';
+  try{const bytes=await read(file);if(current!==generation)return;prepared={blob:new Blob([bytes],{type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'}),name:file.name};status.textContent='準備完了：'+file.name;button.disabled=false;}
+  catch(e){if(current!==generation)return;status.textContent='ファイルにアクセスできません。端末に保存したExcelを選び直してください。';picker.value='';}
+ });
+ form.addEventListener('submit',async e=>{
+  e.preventDefault();if(busy)return;if(!prepared){status.textContent='Excelファイルを選び直してください。';return;}
+  if(form.elements.mode.value==='replace'&&!form.elements.confirm.checked){status.textContent='全件入れ替えには削除の承認が必要です。';return;}
+  const data=new FormData();for(const el of form.elements){if(!el.name||el===picker||el.disabled||((el.type==='checkbox'||el.type==='radio')&&!el.checked))continue;data.append(el.name,el.value);}
+  data.append('file',prepared.blob,prepared.name);busy=true;button.disabled=true;picker.disabled=true;status.textContent='Excelを送信しています…';
+  try{const response=await fetch(form.action,{method:'POST',body:data,credentials:'same-origin',headers:{'X-OC-Excel':'1'}});if(!response.ok)throw new Error('HTTP '+response.status);const result=await response.json();if(result.next){location.assign(result.next);return;}throw new Error('invalid response');}
+  catch(e){status.textContent='送信に失敗しました。通信状況と図鑑の更新状況を確認してから再試行してください。';}
+  finally{busy=false;button.disabled=false;picker.disabled=false;}
+ });
+})();
+</script><p class="muted">名前・読み・種族で照合します。重複名は安全のため更新を中止します。</p></div><div class="panel"><form action="/new" method="post"><input type="hidden" name="csrf" value="{{csrf}}"><input name="name" placeholder="新しいキャラクター名" required><p><button>キャラクター追加</button></p></form><a href="/export">Excel書き出し</a>　<a href="/backup">直前のバックアップ取得</a></div>''',listed=listed)
 @app.post('/listing')
 def listing():
  guard()
@@ -217,13 +240,16 @@ def delete(id):
 @app.post('/import')
 def imp():
  guard()
+ def done(path):
+  if request.headers.get("X-OC-Excel")=="1": return jsonify(next="/room/"+ctx.room+path)
+  return redirect(path)
  try: rows=parse(io.BytesIO(request.files['file'].read()))
- except Exception: flash('Excelを読み込めませんでした。'); return redirect('/manage')
+ except Exception: flash('Excelを読み込めませんでした。'); return done('/manage')
  mode=request.form.get('mode'); names=[(n,f.get('読み',''),f.get('種族','')) for n,f,g in rows]
- if not rows or len(set(names))!=len(names) or (mode=='replace' and 'confirm' not in request.form): flash('空のファイル、重複名、または削除未承認のため中止しました。'); return redirect('/manage')
+ if not rows or len(set(names))!=len(names) or (mode=='replace' and 'confirm' not in request.form): flash('空のファイル、重複名、または削除未承認のため中止しました。'); return done('/manage')
  with db() as c:
   old=c.execute('SELECT * FROM chars').fetchall(); mapping={(r['name'],json.loads(r['fields']).get('読み',''),json.loads(r['fields']).get('種族','')):r for r in old}
-  if len(mapping)!=len(old): flash('既存データに同一の照合キーがあります。'); return redirect('/manage')
+  if len(mapping)!=len(old): flash('既存データに同一の照合キーがあります。'); return done('/manage')
   with sqlite3.connect(roomroot()/'backup.sqlite') as b: c.backup(b)
   for n,f,g in rows:
    r=mapping.get((n,f.get('読み',''),f.get('種族','')))
@@ -240,7 +266,7 @@ def imp():
   if mode=='replace':
    for n,r in mapping.items():
     if n not in names: c.execute('DELETE FROM pics WHERE cid=?',(r['id'],)); c.execute('DELETE FROM chars WHERE id=?',(r['id'],))
- flash(f'{len(rows)} 件のExcelデータを処理しました。'); return redirect('/')
+ flash(f'{len(rows)} 件のExcelデータを処理しました。'); return done('/')
 @app.route('/backup')
 def backup():
  guard(); p=roomroot()/'backup.sqlite'
