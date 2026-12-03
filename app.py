@@ -12,21 +12,56 @@ root=Path(os.environ.get('DATA_DIR','data')); root.mkdir(parents=True,exist_ok=T
 def roomroot(): return root/'rooms'/ctx.room
 def db():
  c=sqlite3.connect(roomroot()/'oc.sqlite'); c.row_factory=sqlite3.Row; return c
+import unicodedata
+from datetime import date, datetime, time
+from openpyxl.utils import get_column_letter
+
+def norm_header(v):
+ return re.sub(r'[\s_]+','',unicodedata.normalize('NFKC',str(v or '')).casefold())
+NAME_HEADERS={'名前','氏名','キャラクター名','キャラ名','name','charactername','fullname','フルネーム','姓名','本名'}
+ALIASES={'読み':['読み','ふりがな','読み仮名','ヨミガナ','よみがな','reading','kana'],'種族':['種族','種族名','species','race'],'能力':['能力','能力名','特殊能力','権能','能力に該当するもの','ability','abilities'],'職業':['職業','役職','仕事','occupation','job','profession'],'部活':['部活','部活動','所属部活','クラブ','クラブ活動','club'],'性別':['性別','gender','sex'],'誕生日':['誕生日','生年月日','生日','birthday','birthdate'],'誕生月':['誕生月','誕生日(月)','birthmonth'],'身長':['身長','height'],'年齢':['年齢','age'],'体重':['体重','weight'],'クラス':['クラス','学級','所属クラス','組','class'],'所属':['所属','所属組織','組織','group'],'出身地':['出身地','出身','origin'],'瞳色':['瞳色','瞳','目の色'],'髪色':['髪色','髪の色']}
+def lookup(f,k):
+ for alias in ALIASES.get(k,[k]):
+  for h,v in f.items():
+   if norm_header(h)==norm_header(alias) and v is not None and str(v).strip(): return str(v).strip()
+ return ''
+def cell_text(cell, cached):
+ v=cell.value
+ if cell.data_type=='f': v=cached.value if cached.value is not None else v
+ if isinstance(v,datetime): return v.date().isoformat() if v.time()==time() else v.isoformat(sep=' ')
+ if isinstance(v,(date,time)): return v.isoformat()
+ if v is None:return ''
+ if isinstance(v,(int,float)) and not isinstance(v,bool) and re.fullmatch(r'0+',cell.number_format or '') and int(v)==v: return str(int(v)).zfill(len(cell.number_format))
+ return str(v)
 def parse(file):
- w=load_workbook(file,read_only=True,data_only=True); out=[]
- for s in w:
-  rows=iter(s.values); heads=next(rows,()); names=[i for i,h in enumerate(heads) if str(h).strip().casefold() in ('名前','氏名','キャラクター名','name','character name')];
-  if not names: continue
-  for row in rows:
-   name=' '.join(str(row[i]).strip() for i in names if i<len(row) and row[i] is not None).strip()
-   if not name: continue
-   fields={}; counts={}
+ raw=file.read(); w=load_workbook(io.BytesIO(raw),data_only=False); cached=load_workbook(io.BytesIO(raw),data_only=True); out=[]; skipped=[]
+ try:
+  for sheet in w:
+   if sheet.max_row*sheet.max_column>2000000: raise ValueError('シートが大きすぎます')
+   cs=cached[sheet.title]; matrix=[[cell_text(c,cs.cell(c.row,c.column)) for c in row] for row in sheet.iter_rows()]
+   if not any(any(x.strip() for x in row) for row in matrix): continue
+   # 横方向の表。タイトル行・空行を許容する。
+   candidates=[(i,row) for i,row in enumerate(matrix[:100]) if any(norm_header(x) in NAME_HEADERS for x in row)]
+   if not candidates: skipped.append(sheet.title); continue
+   hi,heads=max(candidates,key=lambda item:sum(norm_header(x) in NAME_HEADERS or any(norm_header(x)==norm_header(a) for aliases in ALIASES.values() for a in aliases) for x in item[1]))
+   names=[i for i,h in enumerate(heads) if norm_header(h) in NAME_HEADERS]; surname=[i for i,h in enumerate(heads) if norm_header(h) in ('姓','苗字','名字','surname','lastname')]
+   used=set(); keys={}
    for i,h in enumerate(heads):
-    if h is None or i in names: continue
-    k=str(h); counts[k]=counts.get(k,0)+1; k=k if counts[k]==1 else k+' '+str(counts[k]); v=row[i] if i<len(row) else None
-    fields[k]='' if v is None else str(v)
-   out.append((name,fields,'' if s.title.strip().casefold()=='sheet1' else s.title))
- w.close(); return out
+    if i in names: continue
+    base=h.strip() or '無題列 '+get_column_letter(i+1); key=base; n=2
+    while key in used: key=base+' '+str(n); n+=1
+    used.add(key); keys[i]=key
+   for row in matrix[hi+1:]:
+    if not any(x.strip() for x in row): continue
+    if row==heads: continue
+    name=' '.join(row[i].strip() for i in names if row[i].strip())
+    if not name: raise ValueError(sheet.title+' に名前のないデータ行があります')
+    # 既存の氏名照合を維持し、姓は独立項目として保存する。
+    fields={k:row[i] for i,k in keys.items() if heads[i].strip() or row[i].strip()}
+    out.append((name,fields,'' if re.fullmatch(r'sheet\d+',sheet.title.strip(),re.I) else sheet.title))
+  if skipped: raise ValueError('名前の見出しを特定できないシート: '+ '、'.join(skipped))
+  return out
+ finally: w.close(); cached.close()
 def init():
  with db() as c:
   c.executescript('CREATE TABLE IF NOT EXISTS chars(id INTEGER PRIMARY KEY,name TEXT,fields TEXT,grp TEXT,auto INTEGER DEFAULT 1,weight TEXT DEFAULT "",public INTEGER DEFAULT 1,edited TEXT DEFAULT "[]"); CREATE TABLE IF NOT EXISTS pics(id INTEGER PRIMARY KEY,cid INTEGER,data BLOB); CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY,v TEXT);')
@@ -103,8 +138,7 @@ for key,field,label in [('age','年齢','年齢'),('height','身長','身長'),(
   if key=='id' and not desc: continue
   SORT_OPTIONS.append((k,label+('（新しい順）' if key=='id' else ('（降順）' if desc else '（昇順）'))))
 def field_text(r,k):
- f=json.loads(r['fields']); aliases={'性別':['性別','gender','sex'],'誕生日':['誕生日','生年月日','生日'],'部活':['部活','部活動','所属部活','クラブ','クラブ活動'],'クラス':['クラス','学級','所属クラス','組'],'種族':['種族','種族名'],'能力':['能力','能力名','特殊能力','権能'],'所属':['所属','所属組織','組織'],'読み':['読み','ふりがな','読み仮名'],'職業':['職業','役職']}
- return next((str(f[x]).strip() for x in aliases.get(k,[k]) if f.get(x) is not None and str(f[x]).strip()), '') or (r['grp'] if k=='所属' else '')
+ return lookup(json.loads(r['fields']),k) or (r['grp'] if k=='所属' else '')
 def field_number(r,k):
  import unicodedata, math
  v=unicodedata.normalize('NFKC',field_text(r,k)).replace(',','').strip().lower()
@@ -160,7 +194,8 @@ def detail(id):
  else:
   for k in ('誕生月','誕生日'):
    if raw.get(k): f[k]=raw[k]
- if w: f['体重']=w+' kg'
+ if raw.get('体重'): f['体重']=raw['体重']
+ elif w: f['体重']=w+' kg'
  return page('''<a href="{{back}}">← 一覧</a><div class="charnav">{% if prev %}<a class="btn" href="/c/{{prev}}{{suffix}}">‹ 前のキャラ</a>{% else %}<span class="disabled">‹ 前のキャラ</span>{% endif %}<span>{{position}}</span>{% if nxt %}<a class="btn" href="/c/{{nxt}}{{suffix}}">次のキャラ ›</a>{% else %}<span class="disabled">次のキャラ ›</span>{% endif %}</div><h1>{{r.name}}</h1><p class="muted">{{r.grp}}</p>{% if admin %}<a class="btn" href="/edit/{{r.id}}{% if request.args.get('from_group','').isdigit() %}?from_group={{request.args.get('from_group')}}{% endif %}">編集する</a>{% endif %}<section class="panel image-panel"><h2>イラスト</h2>{% if pics %}<div class="image-track" id="image-track" tabindex="0" aria-label="イラスト一覧">{% for p in pics %}<figure class="image-slide"><img src="/pic/{{p.id}}" alt="{{r.name}}のイラスト {{loop.index}}" {% if not loop.first %}loading="lazy"{% endif %}></figure>{% endfor %}</div>{% if pics|length > 1 %}<div class="image-nav"><button type="button" id="prev-image" aria-label="前の画像">‹</button><span id="image-count" aria-live="polite">1 / {{pics|length}}</span><button type="button" id="next-image" aria-label="次の画像">›</button></div><p class="muted image-hint">左右にスワイプして切り替え</p>{% endif %}{% else %}<p class="muted">画像未登録</p>{% endif %}</section><script>(()=>{const t=document.querySelector('#image-track'),p=document.querySelector('#prev-image'),n=document.querySelector('#next-image'),c=document.querySelector('#image-count');if(!t||!p)return;const slides=[...t.children];let i=0;function sync(){i=slides.reduce((best,e,j)=>Math.abs(e.offsetLeft-t.offsetLeft-t.scrollLeft)<Math.abs(slides[best].offsetLeft-t.offsetLeft-t.scrollLeft)?j:best,0);c.textContent=(i+1)+' / '+slides.length;p.disabled=i===0;n.disabled=i===slides.length-1}function go(d){const j=Math.max(0,Math.min(slides.length-1,i+d));t.scrollTo({left:slides[j].offsetLeft-t.offsetLeft,behavior:'smooth'})}p.onclick=()=>go(-1);n.onclick=()=>go(1);t.addEventListener('scroll',sync,{passive:true});t.addEventListener('keydown',e=>{if(e.key==='ArrowRight'||e.key==='ArrowLeft'){e.preventDefault();go(e.key==='ArrowRight'?1:-1)}});sync()})();</script><section class="panel"><h2>プロフィール</h2><dl>{% for k,v in f.items() %}<dt>{{k}}</dt><dd>{{v}}</dd>{% endfor %}</dl></section>''',r=r,pics=pics,f=f,prev=prev,nxt=nxt,suffix=suffix,back=back,position=f'{i+1} / {len(ids)}' if i>=0 else '')
 @app.route('/pic/<int:id>')
 def pic(id):
@@ -244,7 +279,8 @@ def imp():
   if request.headers.get("X-OC-Excel")=="1": return jsonify(next="/room/"+ctx.room+path)
   return redirect(path)
  try: rows=parse(io.BytesIO(request.files['file'].read()))
- except Exception: flash('Excelを読み込めませんでした。'); return done('/manage')
+ except ValueError as e: flash('Excelの取り込みを中止しました: '+str(e)); return done('/manage')
+ except Exception: flash('Excelを読み込めませんでした。xlsx形式を確認してください。'); return done('/manage')
  mode=request.form.get('mode'); names=[(n,f.get('読み',''),f.get('種族','')) for n,f,g in rows]
  if not rows or len(set(names))!=len(names) or (mode=='replace' and 'confirm' not in request.form): flash('空のファイル、重複名、または削除未承認のため中止しました。'); return done('/manage')
  with db() as c:
@@ -255,6 +291,7 @@ def imp():
    r=mapping.get((n,f.get('読み',''),f.get('種族','')))
    if not r: c.execute('INSERT INTO chars(name,fields,grp) VALUES(?,?,?)',(n,json.dumps(f,ensure_ascii=False),g)); continue
    if mode=='new': continue
+   if mode!='replace': f={**json.loads(r['fields']),**f}
    if 'keep' in request.form:
     prev=json.loads(r['fields']); edited=json.loads(r['edited']);
     for k in edited:
@@ -557,10 +594,10 @@ def extra_tool(kind):
    group=request.args.get('group','')
    for r in data:
     if group and group not in r['groups']: continue
-    f=r['fields']; v=unicodedata.normalize('NFKC',str(f.get('誕生日',''))); m=re.search(r'(\d{1,2})\s*月\s*(\d{1,2})\s*日',v) or re.fullmatch(r'(?:\d{4}[-/])?(\d{1,2})[-/](\d{1,2})(?: .*?)?',v)
+    f=r['fields']; v=unicodedata.normalize('NFKC',lookup(f,'誕生日')); m=re.search(r'(\d{1,2})\s*月\s*(\d{1,2})\s*日',v) or re.fullmatch(r'(?:\d{4}[-/])?(\d{1,2})[-/](\d{1,2})(?: .*?)?',v)
     if m: a,b=map(int,m.groups())
     else:
-     try: a=int(str(f.get('誕生月','')).replace('月','')); b=int(v.replace('日',''))
+     try: a=int(lookup(f,'誕生月').replace('月','')); b=int(v.replace('日',''))
      except ValueError: continue
     if a==month and 1<=b<=calendar.monthrange(2024,month)[1]: days.setdefault(b,[]).append(byid[str(r['id'])])
    total=calendar.monthrange(2024,month)[1]; return page(EXTRA_HEAD+EXTRA_CARDS+CAL55,**locals())
@@ -570,7 +607,7 @@ def extra_tool(kind):
     guard(); fields=list(dict.fromkeys(x.strip() for x in request.form.get('fields','').splitlines() if x.strip())); extra_save(c,key,fields); return redirect('/tools/jobs')
    buckets={}
    for r in data:
-    for v in (split_memberships(field_text(byid[str(r['id'])],field)) if field in ('職業','部活','部活動') else [str(r['fields'].get(field,''))] if field in ('種族','種族名') else re.split(r'[,、／/\n]+',str(r['fields'].get(field,'')))):
+    for v in (split_memberships(lookup(r['fields'],field)) if field in ('職業','部活','部活動') else [lookup(r['fields'],field)] if field in ('種族','種族名') else re.split(r'[,、／/\n]+',lookup(r['fields'],field))):
      if v.strip(): buckets.setdefault(v.strip(),[]).append(byid[str(r['id'])])
    return page(EXTRA_HEAD+EXTRA_CARDS+JOBS55,**locals())
   if kind=='items':
