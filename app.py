@@ -69,9 +69,21 @@ def save_theme():
   if 'remove_image' in request.form: c.execute("DELETE FROM meta WHERE k='theme:image'")
   if data is not None: c.execute("INSERT OR REPLACE INTO meta VALUES('theme:image',?)",(data,))
  flash('背景を保存しました。'); return redirect('/')
+MENU_ITEMS = [('groups', 'グループ'), ('relations', '相関図'), ('world', '世界観'), ('gallery', 'イラスト'), ('height', '身長比較'), ('age', '年齢比較'), ('species', '種族一覧'), ('ability', '能力一覧'), ('gacha', 'ガチャ'), ('notes', '創作メモ'), ('club', '部活一覧'), ('class', 'クラス一覧'), ('birthday','誕生日一覧'), ('gender','性別一覧'), ('prompt','プロンプト作成')]
+def menu_enabled():
+ if not getattr(ctx,'room',None) or not (roomroot()/'oc.sqlite').exists(): return []
+ with db() as c: rec=c.execute("SELECT v FROM meta WHERE k='menu:enabled'").fetchone()
+ return json.loads(rec[0]) if rec else [k for k,v in MENU_ITEMS]
+@app.post('/menu-settings')
+def save_menu_settings():
+ guard()
+ selected=[k for k,v in MENU_ITEMS if k in request.form.getlist('enabled')]
+ with db() as c: c.execute("INSERT OR REPLACE INTO meta VALUES('menu:enabled',?)",(json.dumps(selected),))
+ flash('メニュー表示設定を保存しました。')
+ return redirect('/')
 def page(body,**kw):
  color,bg=theme()
- kw.update(theme_color=color,theme_image=bg)
+ kw.update(theme_color=color,theme_image=bg,menu_items=MENU_ITEMS,menu_enabled=menu_enabled())
  if request.path.startswith('/c/') and request.args.get('from_group','').isdigit(): body='<p><a class="btn" href="/tools/groups">← グループへ戻る</a></p>'+body
  html=render_template_string(BASE+body+'</main></html>',admin=admin(),csrf=token(),room=getattr(ctx,"room",None),site_home="/__site_home__",**kw)
  prefix='/room/'+ctx.room if getattr(ctx,'room',None) else ''
@@ -90,7 +102,7 @@ for key,field,label in [('age','年齢','年齢'),('height','身長','身長'),(
   if key=='id' and not desc: continue
   SORT_OPTIONS.append((k,label+('（新しい順）' if key=='id' else ('（降順）' if desc else '（昇順）'))))
 def field_text(r,k):
- f=json.loads(r['fields']); aliases={'種族':['種族','種族名'],'能力':['能力','能力名','特殊能力','権能'],'所属':['所属','所属組織','組織'],'読み':['読み','ふりがな','読み仮名'],'職業':['職業','役職']}
+ f=json.loads(r['fields']); aliases={'性別':['性別','gender','sex'],'誕生日':['誕生日','生年月日','生日'],'部活':['部活','部活動','所属部活','クラブ','クラブ活動'],'クラス':['クラス','学級','所属クラス','組'],'種族':['種族','種族名'],'能力':['能力','能力名','特殊能力','権能'],'所属':['所属','所属組織','組織'],'読み':['読み','ふりがな','読み仮名'],'職業':['職業','役職']}
  return next((str(f[x]).strip() for x in aliases.get(k,[k]) if f.get(x) is not None and str(f[x]).strip()), '') or (r['grp'] if k=='所属' else '')
 def field_number(r,k):
  import unicodedata, math
@@ -121,7 +133,7 @@ def index():
  with db() as c: rows=c.execute('SELECT *, (SELECT min(id) FROM pics WHERE cid=chars.id) pic FROM chars '+('' if admin() else 'WHERE public=1')+' ORDER BY id').fetchall()
  sort=request.args.get('sort',''); groups=sorted(set(r['grp'] for r in rows if r['grp']));
  with db() as c: custom=search_groups(c,rows); rows=filtered_rows(c,rows,q,g,sort)
- return page('''<div class="panel toolmenu"><a class="btn" href="/tools/groups">グループ</a><a class="btn" href="/tools/relations">相関図</a><a class="btn" href="/tools/world">世界観</a><a class="btn" href="/tools/gallery">イラスト</a><a class="btn" href="/tools/height">身長比較</a><a class="btn" href="/tools/age">年齢比較</a><a class="btn" href="/tools/species">種族一覧</a><a class="btn" href="/tools/ability">能力一覧</a><a class="btn" href="/tools/gacha">ガチャ</a><a class="btn" href="/tools/notes">創作メモ</a></div><p class="muted">CHARACTER ARCHIVE</p><h1>キャラクター図鑑</h1><form class="panel" method="get"><input name="q" placeholder="名前・能力・設定を検索" value="{{q}}"><label>グループ</label><select name="g"><option value="">すべて</option>{% for x in groups %}<option {% if x==g %}selected{% endif %}>{{x}}</option>{% endfor %}{% for i,x in custom.items() %}<option value="group:{{i}}" {% if g=='group:'+i %}selected{% endif %}>{{x.title}}</option>{% endfor %}</select><label>並び順</label><select name="sort">{% for key,label in sort_options %}<option value="{{key}}" {% if sort==key %}selected{% endif %}>{{label}}</option>{% endfor %}</select><p><button>検索</button></p></form><p class="muted">{{rows|length}} 人</p><div class="grid">{% for r in rows %}<a class="tile" href="/c/{{r.id}}?q={{q|urlencode}}&amp;g={{g|urlencode}}&amp;sort={{sort|urlencode}}">{% if r.pic %}<img class="portrait" loading="lazy" src="/pic/{{r.pic}}">{% else %}<div class="placeholder">画像未登録</div>{% endif %}<div><small class="muted">{{r.grp}} {% if not r.public %}・非公開{% endif %}</small><br><b>{{r.name}}</b></div></a>{% endfor %}</div>''',rows=rows,q=request.args.get('q',''),groups=groups,g=g,custom=custom,sort=sort,sort_options=SORT_OPTIONS)
+ return page('''{% if menu_enabled %}<div class="panel toolmenu">{% for key,label in menu_items if key in menu_enabled %}<a class="btn" href="/tools/{{key}}">{{label}}</a>{% endfor %}</div>{% endif %}<p class="muted">CHARACTER ARCHIVE</p><h1>キャラクター図鑑</h1><form class="panel" method="get"><input name="q" placeholder="名前・能力・設定を検索" value="{{q}}"><label>グループ</label><select name="g"><option value="">すべて</option>{% for x in groups %}<option {% if x==g %}selected{% endif %}>{{x}}</option>{% endfor %}{% for i,x in custom.items() %}<option value="group:{{i}}" {% if g=='group:'+i %}selected{% endif %}>{{x.title}}</option>{% endfor %}</select><label>並び順</label><select name="sort">{% for key,label in sort_options %}<option value="{{key}}" {% if sort==key %}selected{% endif %}>{{label}}</option>{% endfor %}</select><p><button>検索</button></p></form><p class="muted">{{rows|length}} 人</p><div class="grid">{% for r in rows %}<a class="tile" href="/c/{{r.id}}?q={{q|urlencode}}&amp;g={{g|urlencode}}&amp;sort={{sort|urlencode}}">{% if r.pic %}<img class="portrait" loading="lazy" src="/pic/{{r.pic}}">{% else %}<div class="placeholder">画像未登録</div>{% endif %}<div><small class="muted">{{r.grp}} {% if not r.public %}・非公開{% endif %}</small><br><b>{{r.name}}</b></div></a>{% endfor %}</div>''',rows=rows,q=request.args.get('q',''),groups=groups,g=g,custom=custom,sort=sort,sort_options=SORT_OPTIONS)
 def get(c,id):
  r=c.execute('SELECT * FROM chars WHERE id=?',(id,)).fetchone()
  if not r or (not r['public'] and not admin()): abort(404)
@@ -169,7 +181,7 @@ def logout(): guard(); session.clear(); return redirect('/')
 def manage():
  guard()
  with accounts() as c: listed=c.execute('SELECT listed FROM accounts WHERE slug=?',(ctx.room,)).fetchone()[0]
- return page('''<h1>管理メニュー</h1><div class="panel"><h2>背景カスタマイズ</h2><form method="post" action="/theme" enctype="multipart/form-data"><input type="hidden" name="csrf" value="{{csrf}}"><label>背景色</label><input type="color" name="color" value="{{theme_color}}"><label>背景画像（任意）</label><input type="file" name="background" accept="image/*"><label><input type="checkbox" name="remove_image"> 現在の背景画像を解除</label><p><button>背景を適用</button></p></form></div><div class="panel"><h2>ホームへの掲載設定</h2><form method="post" action="/listing"><input type="hidden" name="csrf" value="{{csrf}}"><label><input type="checkbox" name="listed" {% if listed %}checked{% endif %}> 他の人がホームで検索できるようにする</label><p class="muted">掲載を解除してもURLを知っている人は公開キャラを閲覧できます。</p><button>{{ '適用してグループへ戻る' if request.args.get('from_group','').isdigit() else '適用して図鑑へ戻る' }}</button></form></div><div class="panel"><h2>Excelの再読み込み</h2><form action="/import" method="post" enctype="multipart/form-data"><input type="hidden" name="csrf" value="{{csrf}}"><input type="file" name="file" accept=".xlsx" required><label>読み込み方法</label><select name="mode"><option value="merge">既存更新・新規追加</option><option value="new">新規のみ</option><option value="replace">全件入れ替え</option></select><label><input type="checkbox" name="keep" checked> 手動編集した設定を優先</label><label><input type="checkbox" name="images" checked> 既存画像を保持</label><label><input type="checkbox" name="weights" checked> 体重設定を保持</label><label><input type="checkbox" name="confirm"> 全件入れ替えの場合、削除を承認</label><p><button>読み込む</button></p></form><p class="muted">名前・読み・種族で照合します。重複名は安全のため更新を中止します。</p></div><div class="panel"><form action="/new" method="post"><input type="hidden" name="csrf" value="{{csrf}}"><input name="name" placeholder="新しいキャラクター名" required><p><button>キャラクター追加</button></p></form><a href="/export">Excel書き出し</a>　<a href="/backup">直前のバックアップ取得</a></div>''',listed=listed)
+ return page('''<h1>管理メニュー</h1><div class="panel"><h2>メニュー表示設定</h2><form method="post" action="/menu-settings"><input type="hidden" name="csrf" value="{{csrf}}">{% for key,label in menu_items %}<label><input type="checkbox" name="enabled" value="{{key}}" {% if key in menu_enabled %}checked{% endif %}> {{label}}</label>{% endfor %}<p class="muted">非表示にしてもデータは削除されません。</p><button>適用して図鑑へ戻る</button></form></div><div class="panel"><h2>背景カスタマイズ</h2><form method="post" action="/theme" enctype="multipart/form-data"><input type="hidden" name="csrf" value="{{csrf}}"><label>背景色</label><input type="color" name="color" value="{{theme_color}}"><label>背景画像（任意）</label><input type="file" name="background" accept="image/*"><label><input type="checkbox" name="remove_image"> 現在の背景画像を解除</label><p><button>背景を適用</button></p></form></div><div class="panel"><h2>ホームへの掲載設定</h2><form method="post" action="/listing"><input type="hidden" name="csrf" value="{{csrf}}"><label><input type="checkbox" name="listed" {% if listed %}checked{% endif %}> 他の人がホームで検索できるようにする</label><p class="muted">掲載を解除してもURLを知っている人は公開キャラを閲覧できます。</p><button>{{ '適用してグループへ戻る' if request.args.get('from_group','').isdigit() else '適用して図鑑へ戻る' }}</button></form></div><div class="panel"><h2>Excelの再読み込み</h2><form action="/import" method="post" enctype="multipart/form-data"><input type="hidden" name="csrf" value="{{csrf}}"><input type="file" name="file" accept=".xlsx" required><label>読み込み方法</label><select name="mode"><option value="merge">既存更新・新規追加</option><option value="new">新規のみ</option><option value="replace">全件入れ替え</option></select><label><input type="checkbox" name="keep" checked> 手動編集した設定を優先</label><label><input type="checkbox" name="images" checked> 既存画像を保持</label><label><input type="checkbox" name="weights" checked> 体重設定を保持</label><label><input type="checkbox" name="confirm"> 全件入れ替えの場合、削除を承認</label><p><button>読み込む</button></p></form><p class="muted">名前・読み・種族で照合します。重複名は安全のため更新を中止します。</p></div><div class="panel"><form action="/new" method="post"><input type="hidden" name="csrf" value="{{csrf}}"><input name="name" placeholder="新しいキャラクター名" required><p><button>キャラクター追加</button></p></form><a href="/export">Excel書き出し</a>　<a href="/backup">直前のバックアップ取得</a></div>''',listed=listed)
 @app.post('/listing')
 def listing():
  guard()
@@ -294,10 +306,40 @@ class RoomMiddleware:
   if m: environ['oc.room']=m[1]; environ['PATH_INFO']=m[2] or '/'
   return self.inner(environ,start)
 app.wsgi_app=RoomMiddleware(app.wsgi_app)
+def birthday_month(r,value):
+ import unicodedata
+ f=json.loads(r['fields']); v=unicodedata.normalize('NFKC',value)
+ m=re.search(r'(\d{1,2})\s*月',v)
+ if not m: m=re.fullmatch(r'(?:\d{4}[-/])?(\d{1,2})[-/]\d{1,2}(?: .*?)?',v)
+ raw=m.group(1) if m else str(f.get('誕生月') or f.get('誕生日(月)') or f.get('月') or '')
+ raw=unicodedata.normalize('NFKC',raw).strip().removesuffix('月')
+ return str(int(raw))+'月' if raw.isdecimal() and 1<=int(raw)<=12 else ''
+
+def prompt_tool():
+ with db() as c:
+  rows=c.execute('SELECT *, (SELECT min(id) FROM pics WHERE cid=chars.id) pic FROM chars '+('' if admin() else 'WHERE public=1')+' ORDER BY id').fetchall()
+  cid=request.args.get('id',''); selected=next((r for r in rows if str(r['id'])==cid),None)
+  if cid and selected is None: abort(404)
+  key='prompt:'+cid
+  if request.method=='POST':
+   guard()
+   if selected is None: abort(404)
+   c.execute('INSERT OR REPLACE INTO meta VALUES(?,?)',(key,request.form.get('prompt','')))
+   return redirect('/tools/prompt?id='+cid)
+  saved=c.execute('SELECT v FROM meta WHERE k=?',(key,)).fetchone() if selected else None
+ prompt=''
+ if selected:
+  f=json.loads(selected['fields'])
+  explicit=next((str(v) for k,v in f.items() if k.lower() in ('プロンプト','prompt','画像生成プロンプト') and v), '')
+  visual=[k+'：'+str(v) for k,v in f.items() if v and any(x in k for x in ('髪','瞳','目','服','衣装','外見','容姿','特徴','性別','種族','身長','体型','年齢','表情'))]
+  prompt=saved[0] if saved else explicit or 'anime illustration, original character design, '+ '、'.join(visual)
+ return page(PROMPT_PAGE,rows=rows,selected=selected,prompt=prompt)
+PROMPT_PAGE='''<a href="/">← 図鑑</a><h1>プロンプト作成</h1>{% if selected %}<a href="/tools/prompt">← キャラクター一覧</a><div class="panel"><h2>{{selected.name}}</h2>{% if selected.pic %}<img src="/pic/{{selected.pic}}" style="max-width:120px;max-height:160px;object-fit:contain">{% endif %}<form method="post"><input type="hidden" name="csrf" value="{{csrf}}"><label>イラスト生成用プロンプト</label><textarea id="promptText" name="prompt" rows="9" {% if not admin %}readonly{% endif %}>{{prompt}}</textarea><p class="muted">登録済みの外見情報から作成します。画像解析や自動英訳は行いません。</p><button type="button" onclick="copyPrompt()">コピー</button> {% if admin %}<button>保存</button>{% endif %}<span id="copyStatus" role="status"></span></form></div><script>async function copyPrompt(){const t=document.getElementById('promptText');try{await navigator.clipboard.writeText(t.value);document.getElementById('copyStatus').textContent=' コピーしました';}catch(e){t.focus();t.select();document.getElementById('copyStatus').textContent=' 選択した文字をコピーしてください';}}</script>{% else %}<div class="grid">{% for r in rows %}<a class="tile" href="/tools/prompt?id={{r.id}}">{% if r.pic %}<img class="portrait" src="/pic/{{r.pic}}" loading="lazy">{% else %}<div class="placeholder">画像未登録</div>{% endif %}<div>{{r.name}}</div></a>{% endfor %}</div>{% endif %}'''
+
 def comparison(kind):
  if request.method!='GET': abort(405)
  with db() as c: rows=c.execute('SELECT *, (SELECT min(id) FROM pics WHERE cid=chars.id) pic FROM chars '+('' if admin() else 'WHERE public=1')+' ORDER BY id').fetchall()
- field,label={'age':('年齢','年齢比較'),'height':('身長','身長比較'),'species':('種族','種族一覧'),'ability':('能力','能力一覧')}[kind]
+ field,label={'age':('年齢','年齢比較'),'height':('身長','身長比較'),'species':('種族','種族一覧'),'ability':('能力','能力一覧'),'club':('部活','部活一覧'),'class':('クラス','クラス一覧'),'gender':('性別','性別一覧'),'birthday':('誕生日','誕生日一覧')}[kind]
  numeric=kind in ('age','height'); groups={}; entries=[]
  if numeric:
   for r in rows: entries.append((r,field_number(r,field),field_text(r,field)))
@@ -305,16 +347,19 @@ def comparison(kind):
  else:
   for r in rows:
    value=field_text(r,field)
-   parts=re.split(r'[、\n；;／]',value) if kind=='ability' else [value]
+   if kind=='birthday': value=birthday_month(r,value)
+   parts=re.split(r'[、\n；;／]',value) if kind in ('ability','club') else [value]
    for part in dict.fromkeys(x.strip() for x in parts if x.strip()): groups.setdefault(part,[]).append(r)
    if not any(x.strip() for x in parts): groups.setdefault('未設定',[]).append(r)
-  groups=dict(sorted(groups.items(),key=lambda x:(x[0]=='未設定',x[0].casefold())))
+  groups=dict(sorted(groups.items(),key=lambda x:(x[0]=='未設定',(int(x[0][:-1]) if kind=='birthday' and x[0].endswith('月') else 99) if kind=='birthday' else x[0].casefold())))
  return page(COMPARE,label=label,numeric=numeric,entries=entries,groups=groups,maximum=max([e[1] or 0 for e in entries]+[1]),order=request.args.get('order','desc'),field=field)
 COMPARE='''<a href="/">← 図鑑</a><h1>{{label}}</h1>{% if numeric %}<form class="panel" method="get"><select name="order"><option value="desc" {% if order!='asc' %}selected{% endif %}>高い順</option><option value="asc" {% if order=='asc' %}selected{% endif %}>低い順</option></select><button>適用</button></form><div class="panel">{% for r,n,raw in entries %}<div style="display:flex;gap:12px;align-items:center;margin:12px 0">{% if r.pic %}<img src="/pic/{{r.pic}}" style="width:48px;height:48px;object-fit:contain">{% endif %}<div style="flex:1;min-width:0"><a href="/c/{{r.id}}">{{r.name}}</a>　{{raw or '未設定'}}{% if n is not none %}<div style="height:12px;background:#eee;border-radius:6px"><div style="height:12px;background:#a58bce;border-radius:6px;width:{{100*n/maximum}}%"></div></div>{% endif %}</div></div>{% else %}<p>キャラクターがいません。</p>{% endfor %}</div>{% else %}{% for name,rs in groups.items() %}<div class="panel"><h2>{{name}}（{{rs|length}}人）</h2><div class="grid">{% for r in rs %}<a class="tile" href="/c/{{r.id}}">{% if r.pic %}<img class="portrait" loading="lazy" src="/pic/{{r.pic}}">{% else %}<div class="placeholder">画像未登録</div>{% endif %}<div>{{r.name}}</div></a>{% endfor %}</div></div>{% else %}<p>キャラクターがいません。</p>{% endfor %}{% endif %}'''
 # Additional creative tools
 @app.route('/tools/<kind>',methods=['GET','POST'])
 def creative(kind):
- if kind in ('age','species','ability','height'): return comparison(kind)
+ if kind in dict(MENU_ITEMS) and kind not in menu_enabled() and not admin(): abort(404)
+ if kind in ('age','species','ability','height','club','class','birthday','gender'): return comparison(kind)
+ if kind=='prompt': return prompt_tool()
  if kind=='relations': return relation_maps()
  if kind=='family': return redirect('/tools/relations')
  if kind in ('timeline','rank','favorites'): return redirect('/')
