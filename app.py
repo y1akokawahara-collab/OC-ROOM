@@ -1,5 +1,5 @@
 from urllib.parse import urlencode
-import os, sqlite3, json, secrets, io, re, hmac
+import os, sqlite3, json, secrets, io, re, hmac, zipfile
 from pathlib import Path
 from flask import jsonify, Flask, request, session, redirect, url_for, render_template_string, abort, send_file, flash, g as ctx
 from openpyxl import load_workbook, Workbook
@@ -34,7 +34,14 @@ def cell_text(cell, cached):
  if isinstance(v,(int,float)) and not isinstance(v,bool) and re.fullmatch(r'0+',cell.number_format or '') and int(v)==v: return str(int(v)).zfill(len(cell.number_format))
  return str(v)
 def parse(file):
- raw=file.read(); w=load_workbook(io.BytesIO(raw),data_only=False); cached=load_workbook(io.BytesIO(raw),data_only=True); out=[]; skipped=[]
+ raw=file.read()
+ if not raw: raise ValueError('ファイルが空です')
+ if raw.startswith(b'\xd0\xcf\x11\xe0'): raise ValueError('旧Excel形式または暗号化ファイルです。Excelでxlsx形式に保存してください')
+ if not zipfile.is_zipfile(io.BytesIO(raw)):
+  raise ValueError('Excelの内部形式を認識できません。xlsxまたはxlsm形式で保存してください')
+ with zipfile.ZipFile(io.BytesIO(raw)) as z:
+  if sum(x.file_size for x in z.infolist())>150*1024*1024: raise ValueError('展開後のファイルが大きすぎます')
+ w=load_workbook(io.BytesIO(raw),data_only=False,keep_links=False); cached=load_workbook(io.BytesIO(raw),data_only=True,keep_links=False); out=[]; skipped=[]
  try:
   for sheet in w:
    if sheet.max_row*sheet.max_column>2000000: raise ValueError('シートが大きすぎます')
@@ -42,8 +49,14 @@ def parse(file):
    if not any(any(x.strip() for x in row) for row in matrix): continue
    # 横方向の表。タイトル行・空行を許容する。
    candidates=[(i,row) for i,row in enumerate(matrix[:100]) if any(norm_header(x) in NAME_HEADERS for x in row)]
+   transposed=list(map(list,zip(*matrix)))
+   vertical=[(i,row) for i,row in enumerate(transposed[:30]) if any(norm_header(x) in NAME_HEADERS for x in row)]
+   def score(item):
+    return sum(norm_header(x) in NAME_HEADERS or any(norm_header(x)==norm_header(a) for aliases in ALIASES.values() for a in aliases) for x in item[1])
+   if vertical and (not candidates or max(map(score,vertical))>max(map(score,candidates))):
+    matrix=transposed; candidates=vertical
    if not candidates: skipped.append(sheet.title); continue
-   hi,heads=max(candidates,key=lambda item:sum(norm_header(x) in NAME_HEADERS or any(norm_header(x)==norm_header(a) for aliases in ALIASES.values() for a in aliases) for x in item[1]))
+   hi,heads=max(candidates,key=score)
    names=[i for i,h in enumerate(heads) if norm_header(h) in NAME_HEADERS]; surname=[i for i,h in enumerate(heads) if norm_header(h) in ('姓','苗字','名字','surname','lastname')]
    used=set(); keys={}
    for i,h in enumerate(heads):
@@ -55,11 +68,12 @@ def parse(file):
     if not any(x.strip() for x in row): continue
     if row==heads: continue
     name=' '.join(row[i].strip() for i in names if row[i].strip())
-    if not name: raise ValueError(sheet.title+' に名前のないデータ行があります')
+    if not name:
+     skipped.append(sheet.title+'：名前のない行'); continue
     # 既存の氏名照合を維持し、姓は独立項目として保存する。
     fields={k:row[i] for i,k in keys.items() if heads[i].strip() or row[i].strip()}
     out.append((name,fields,'' if re.fullmatch(r'sheet\d+',sheet.title.strip(),re.I) else sheet.title))
-  if skipped: raise ValueError('名前の見出しを特定できないシート: '+ '、'.join(skipped))
+  if skipped: raise ValueError('取り込めない行・シートがあります（データ保護のため中止）: '+ '、'.join(dict.fromkeys(skipped)))
   return out
  finally: w.close(); cached.close()
 def init():
@@ -217,7 +231,7 @@ def logout(): guard(); session.clear(); return redirect('/')
 def manage():
  guard()
  with accounts() as c: listed=c.execute('SELECT listed FROM accounts WHERE slug=?',(ctx.room,)).fetchone()[0]
- return page('''<h1>管理メニュー</h1><div class="panel"><h2>メニュー表示設定</h2><form method="post" action="/menu-settings"><input type="hidden" name="csrf" value="{{csrf}}">{% for key,label in menu_items %}<label><input type="checkbox" name="enabled" value="{{key}}" {% if key in menu_enabled %}checked{% endif %}> {{label}}</label>{% endfor %}<p class="muted">非表示にしてもデータは削除されません。</p><button>適用して図鑑へ戻る</button></form></div><div class="panel"><h2>背景カスタマイズ</h2><form method="post" action="/theme" enctype="multipart/form-data"><input type="hidden" name="csrf" value="{{csrf}}"><label>背景色</label><input type="color" name="color" value="{{theme_color}}"><label>背景画像（任意）</label><input type="file" name="background" accept="image/*"><label><input type="checkbox" name="remove_image"> 現在の背景画像を解除</label><p><button>背景を適用</button></p></form></div><div class="panel"><h2>ホームへの掲載設定</h2><form method="post" action="/listing"><input type="hidden" name="csrf" value="{{csrf}}"><label><input type="checkbox" name="listed" {% if listed %}checked{% endif %}> 他の人がホームで検索できるようにする</label><p class="muted">掲載を解除してもURLを知っている人は公開キャラを閲覧できます。</p><button>{{ '適用してグループへ戻る' if request.args.get('from_group','').isdigit() else '適用して図鑑へ戻る' }}</button></form></div><div class="panel"><h2>Excelの再読み込み</h2><form id="excel-import" action="/import" method="post" enctype="multipart/form-data"><input type="hidden" name="csrf" value="{{csrf}}"><input type="file" name="file" required><p id="excel-status" class="muted" role="status" aria-live="polite">.xlsx ファイルを選択してください。</p><label>読み込み方法</label><select name="mode"><option value="merge">既存更新・新規追加</option><option value="new">新規のみ</option><option value="replace">全件入れ替え</option></select><label><input type="checkbox" name="keep" checked> 手動編集した設定を優先</label><label><input type="checkbox" name="images" checked> 既存画像を保持</label><label><input type="checkbox" name="weights" checked> 体重設定を保持</label><label><input type="checkbox" name="confirm"> 全件入れ替えの場合、削除を承認</label><p><button>読み込む</button></p></form><script>
+ return page('''<h1>管理メニュー</h1><div class="panel"><h2>メニュー表示設定</h2><form method="post" action="/menu-settings"><input type="hidden" name="csrf" value="{{csrf}}">{% for key,label in menu_items %}<label><input type="checkbox" name="enabled" value="{{key}}" {% if key in menu_enabled %}checked{% endif %}> {{label}}</label>{% endfor %}<p class="muted">非表示にしてもデータは削除されません。</p><button>適用して図鑑へ戻る</button></form></div><div class="panel"><h2>背景カスタマイズ</h2><form method="post" action="/theme" enctype="multipart/form-data"><input type="hidden" name="csrf" value="{{csrf}}"><label>背景色</label><input type="color" name="color" value="{{theme_color}}"><label>背景画像（任意）</label><input type="file" name="background" accept="image/*"><label><input type="checkbox" name="remove_image"> 現在の背景画像を解除</label><p><button>背景を適用</button></p></form></div><div class="panel"><h2>ホームへの掲載設定</h2><form method="post" action="/listing"><input type="hidden" name="csrf" value="{{csrf}}"><label><input type="checkbox" name="listed" {% if listed %}checked{% endif %}> 他の人がホームで検索できるようにする</label><p class="muted">掲載を解除してもURLを知っている人は公開キャラを閲覧できます。</p><button>{{ '適用してグループへ戻る' if request.args.get('from_group','').isdigit() else '適用して図鑑へ戻る' }}</button></form></div><div class="panel"><h2>Excelの再読み込み</h2><form id="excel-import" action="/import" method="post" enctype="multipart/form-data"><input type="hidden" name="csrf" value="{{csrf}}"><input type="file" name="file" required><p id="excel-status" class="muted" role="status" aria-live="polite">.xlsx / .xlsm ファイルを選択してください。</p><label>読み込み方法</label><select name="mode"><option value="merge">既存更新・新規追加</option><option value="new">新規のみ</option><option value="replace">全件入れ替え</option></select><label><input type="checkbox" name="keep" checked> 手動編集した設定を優先</label><label><input type="checkbox" name="images" checked> 既存画像を保持</label><label><input type="checkbox" name="weights" checked> 体重設定を保持</label><label><input type="checkbox" name="confirm"> 全件入れ替えの場合、削除を承認</label><p><button>読み込む</button></p></form><script>
 (function(){
  const form=document.getElementById('excel-import'), picker=form.elements.file, status=document.getElementById('excel-status'), button=form.querySelector('button');
  let prepared=null, generation=0, busy=false;
@@ -225,7 +239,7 @@ def manage():
  picker.addEventListener('change',async()=>{
   const current=++generation; prepared=null; button.disabled=true;
   const file=picker.files[0]; if(!file){status.textContent='Excelファイルを選択してください。';return;}
-  if(!/\.xlsx$/i.test(file.name)||!file.size||file.size>29*1024*1024){status.textContent='29MB以下の .xlsx ファイルを選択してください。';return;}
+  if(!/\.(xlsx|xlsm)$/i.test(file.name)||!file.size||file.size>29*1024*1024){status.textContent='29MB以下の .xlsx / .xlsm ファイルを選択してください。';return;}
   status.textContent='ファイルを準備しています…';
   try{const bytes=await read(file);if(current!==generation)return;prepared={blob:new Blob([bytes],{type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'}),name:file.name};status.textContent='準備完了：'+file.name;button.disabled=false;}
   catch(e){if(current!==generation)return;status.textContent='ファイルにアクセスできません。端末に保存したExcelを選び直してください。';picker.value='';}
@@ -280,7 +294,8 @@ def imp():
   return redirect(path)
  try: rows=parse(io.BytesIO(request.files['file'].read()))
  except ValueError as e: flash('Excelの取り込みを中止しました: '+str(e)); return done('/manage')
- except Exception: flash('Excelを読み込めませんでした。xlsx形式を確認してください。'); return done('/manage')
+ except Exception as e:
+  app.logger.exception('Excel import failed'); flash('Excel解析エラー（'+type(e).__name__+'）: '+'詳細はサーバーログを確認してください。'); return done('/manage')
  mode=request.form.get('mode'); names=[(n,f.get('読み',''),f.get('種族','')) for n,f,g in rows]
  if not rows or len(set(names))!=len(names) or (mode=='replace' and 'confirm' not in request.form): flash('空のファイル、重複名、または削除未承認のため中止しました。'); return done('/manage')
  with db() as c:
