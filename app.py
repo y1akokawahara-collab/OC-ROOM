@@ -378,6 +378,9 @@ async function ocGeneratePrompt(){
 }
 </script>{% endif %}{% else %}<div class="grid">{% for r in rows %}<a class="tile" href="/tools/prompt?id={{r.id}}">{% if r.pic %}<img class="portrait" src="/pic/{{r.pic}}" loading="lazy">{% else %}<div class="placeholder">画像未登録</div>{% endif %}<div>{{r.name}}</div></a>{% endfor %}</div>{% endif %}'''
 
+def split_memberships(value):
+ return list(dict.fromkeys(x.strip() for x in re.split(r"[、,，､;；/／\n\r\t 　]+",str(value or "")) if x.strip()))
+
 def comparison(kind):
  if request.method!='GET': abort(405)
  with db() as c: rows=c.execute('SELECT *, (SELECT min(id) FROM pics WHERE cid=chars.id) pic FROM chars '+('' if admin() else 'WHERE public=1')+' ORDER BY id').fetchall()
@@ -390,7 +393,7 @@ def comparison(kind):
   for r in rows:
    value=field_text(r,field)
    if kind=='birthday': value=birthday_month(r,value)
-   parts=re.split(r'[、\n；;／]',value) if kind in ('ability','club') else [value]
+   parts=split_memberships(value) if kind=='club' else re.split(r'[、\n；;／]',value) if kind=='ability' else [value]
    for part in dict.fromkeys(x.strip() for x in parts if x.strip()): groups.setdefault(part,[]).append(r)
    if not any(x.strip() for x in parts): groups.setdefault('未設定',[]).append(r)
   groups=dict(sorted(groups.items(),key=lambda x:(x[0]=='未設定',(int(x[0][:-1]) if kind=='birthday' and x[0].endswith('月') else 99) if kind=='birthday' else x[0].casefold())))
@@ -567,7 +570,7 @@ def extra_tool(kind):
     guard(); fields=list(dict.fromkeys(x.strip() for x in request.form.get('fields','').splitlines() if x.strip())); extra_save(c,key,fields); return redirect('/tools/jobs')
    buckets={}
    for r in data:
-    for v in re.split(r'[,、／/\n]+',str(r['fields'].get(field,''))):
+    for v in (split_memberships(field_text(byid[str(r['id'])],field)) if field in ('職業','部活','部活動') else [str(r['fields'].get(field,''))] if field in ('種族','種族名') else re.split(r'[,、／/\n]+',str(r['fields'].get(field,'')))):
      if v.strip(): buckets.setdefault(v.strip(),[]).append(byid[str(r['id'])])
    return page(EXTRA_HEAD+EXTRA_CARDS+JOBS55,**locals())
   if kind=='items':
