@@ -13,7 +13,7 @@ def roomroot(): return root/'rooms'/ctx.room
 def db():
  c=sqlite3.connect(roomroot()/'oc.sqlite'); c.row_factory=sqlite3.Row; return c
 import unicodedata
-from datetime import date, datetime, time
+from datetime import date as ExcelDate, datetime as ExcelDateTime, time as ExcelTime
 from openpyxl.utils import get_column_letter
 
 def norm_header(v):
@@ -28,8 +28,8 @@ def lookup(f,k):
 def cell_text(cell, cached):
  v=cell.value
  if cell.data_type=='f': v=cached.value if cached.value is not None else v
- if isinstance(v,datetime): return v.date().isoformat() if v.time()==time() else v.isoformat(sep=' ')
- if isinstance(v,(date,time)): return v.isoformat()
+ if isinstance(v,ExcelDateTime): return v.date().isoformat() if v.time()==ExcelTime() else v.isoformat(sep=' ')
+ if isinstance(v,(ExcelDate,ExcelTime)): return v.isoformat()
  if v is None:return ''
  if isinstance(v,(int,float)) and not isinstance(v,bool) and re.fullmatch(r'0+',cell.number_format or '') and int(v)==v: return str(int(v)).zfill(len(cell.number_format))
  return str(v)
@@ -249,8 +249,8 @@ def manage():
   if(form.elements.mode.value==='replace'&&!form.elements.confirm.checked){status.textContent='全件入れ替えには削除の承認が必要です。';return;}
   const data=new FormData();for(const el of form.elements){if(!el.name||el===picker||el.disabled||((el.type==='checkbox'||el.type==='radio')&&!el.checked))continue;data.append(el.name,el.value);}
   data.append('file',prepared.blob,prepared.name);busy=true;button.disabled=true;picker.disabled=true;status.textContent='Excelを送信しています…';
-  try{const response=await fetch(form.action,{method:'POST',body:data,credentials:'same-origin',headers:{'X-OC-Excel':'1'}});if(!response.ok)throw new Error('HTTP '+response.status);const result=await response.json();if(result.next){location.assign(result.next);return;}throw new Error('invalid response');}
-  catch(e){status.textContent='送信に失敗しました。通信状況と図鑑の更新状況を確認してから再試行してください。';}
+  try{const response=await fetch(form.action,{method:'POST',body:data,credentials:'same-origin',headers:{'X-OC-Excel':'1'}});if(response.status===403)throw new Error('HTTP 403：管理画面を開き直してログインを確認してください');if(!response.ok)throw new Error('HTTP '+response.status);if(!(response.headers.get('content-type')||'').includes('application/json'))throw new Error('サーバーから予期しない応答が返りました');const result=await response.json();if(result.next){location.assign(result.next);return;}throw new Error('invalid response');}
+  catch(e){status.textContent='送信結果を確認できませんでした：'+(e.message||String(e))+'。図鑑の更新状況を確認してから再試行してください。';}
   finally{busy=false;button.disabled=false;picker.disabled=false;}
  });
 })();
@@ -293,31 +293,34 @@ def imp():
   if request.headers.get("X-OC-Excel")=="1": return jsonify(next="/room/"+ctx.room+path)
   return redirect(path)
  try: rows=parse(io.BytesIO(request.files['file'].read()))
- except ValueError as e: flash('Excelの取り込みを中止しました: '+str(e)); return done('/manage')
+ except ValueError as e: flash('Excelの取り込みを中止しました: '+str(e)[:500]); return done('/manage')
  except Exception as e:
   app.logger.exception('Excel import failed'); flash('Excel解析エラー（'+type(e).__name__+'）: '+'詳細はサーバーログを確認してください。'); return done('/manage')
  mode=request.form.get('mode'); names=[(n,f.get('読み',''),f.get('種族','')) for n,f,g in rows]
  if not rows or len(set(names))!=len(names) or (mode=='replace' and 'confirm' not in request.form): flash('空のファイル、重複名、または削除未承認のため中止しました。'); return done('/manage')
- with db() as c:
-  old=c.execute('SELECT * FROM chars').fetchall(); mapping={(r['name'],json.loads(r['fields']).get('読み',''),json.loads(r['fields']).get('種族','')):r for r in old}
-  if len(mapping)!=len(old): flash('既存データに同一の照合キーがあります。'); return done('/manage')
-  with sqlite3.connect(roomroot()/'backup.sqlite') as b: c.backup(b)
-  for n,f,g in rows:
-   r=mapping.get((n,f.get('読み',''),f.get('種族','')))
-   if not r: c.execute('INSERT INTO chars(name,fields,grp) VALUES(?,?,?)',(n,json.dumps(f,ensure_ascii=False),g)); continue
-   if mode=='new': continue
-   if mode!='replace': f={**json.loads(r['fields']),**f}
-   if 'keep' in request.form:
-    prev=json.loads(r['fields']); edited=json.loads(r['edited']);
-    for k in edited:
-     if k in prev: f[k]=prev[k]
-     else: f.pop(k,None)
-   c.execute('UPDATE chars SET fields=?,grp=?,edited=? WHERE id=?',(json.dumps(f,ensure_ascii=False),g,r['edited'] if 'keep' in request.form else '[]',r['id']))
-   if 'images' not in request.form: c.execute('DELETE FROM pics WHERE cid=?',(r['id'],))
-   if 'weights' not in request.form: c.execute('UPDATE chars SET auto=1,weight="" WHERE id=?',(r['id'],))
-  if mode=='replace':
-   for n,r in mapping.items():
-    if n not in names: c.execute('DELETE FROM pics WHERE cid=?',(r['id'],)); c.execute('DELETE FROM chars WHERE id=?',(r['id'],))
+ try:
+  with db() as c:
+   old=c.execute('SELECT * FROM chars').fetchall(); mapping={(r['name'],json.loads(r['fields']).get('読み',''),json.loads(r['fields']).get('種族','')):r for r in old}
+   if len(mapping)!=len(old): flash('既存データに同一の照合キーがあります。'); return done('/manage')
+   with sqlite3.connect(roomroot()/'backup.sqlite') as b: c.backup(b)
+   for n,f,g in rows:
+    r=mapping.get((n,f.get('読み',''),f.get('種族','')))
+    if not r: c.execute('INSERT INTO chars(name,fields,grp) VALUES(?,?,?)',(n,json.dumps(f,ensure_ascii=False),g)); continue
+    if mode=='new': continue
+    if mode!='replace': f={**json.loads(r['fields']),**f}
+    if 'keep' in request.form:
+     prev=json.loads(r['fields']); edited=json.loads(r['edited']);
+     for k in edited:
+      if k in prev: f[k]=prev[k]
+      else: f.pop(k,None)
+    c.execute('UPDATE chars SET fields=?,grp=?,edited=? WHERE id=?',(json.dumps(f,ensure_ascii=False),g,r['edited'] if 'keep' in request.form else '[]',r['id']))
+    if 'images' not in request.form: c.execute('DELETE FROM pics WHERE cid=?',(r['id'],))
+    if 'weights' not in request.form: c.execute('UPDATE chars SET auto=1,weight="" WHERE id=?',(r['id'],))
+   if mode=='replace':
+    for n,r in mapping.items():
+     if n not in names: c.execute('DELETE FROM pics WHERE cid=?',(r['id'],)); c.execute('DELETE FROM chars WHERE id=?',(r['id'],))
+ except Exception as e:
+  app.logger.exception('Excel database import failed'); flash('保存処理に失敗しました（'+type(e).__name__+'）。変更は取り消されました。'); return done('/manage')
  flash(f'{len(rows)} 件のExcelデータを処理しました。'); return done('/')
 @app.route('/backup')
 def backup():
