@@ -174,12 +174,12 @@ def select_room():
  ctx.room=request.environ.get('oc.room')
  if ctx.room:
   with accounts() as c: exists=c.execute('SELECT 1 FROM accounts WHERE slug=?',(ctx.room,)).fetchone()
-  if not exists: abort(404)
+  if not exists: return page('<div class="panel"><h1>図鑑が見つかりません</h1><p>URL用IDまたは保存データを確認してください。</p><a href="{{site_home}}">ホームへ戻る</a></div>'),404
   roomroot().mkdir(parents=True,exist_ok=True); init()
  elif request.path not in ('/','/register','/enter'): abort(404)
 @app.after_request
 def prefix_redirect(response):
- if getattr(ctx,'room',None) and response.location and response.location.startswith('/') and not response.location.startswith('//'):
+ if getattr(ctx,'room',None) and response.location and response.location.startswith('/') and not response.location.startswith(('//','/room/')):
   response.location='/room/'+ctx.room+response.location
  return response
 original_index=app.view_functions['index']
@@ -192,7 +192,7 @@ def home():
 app.view_functions['index']=home
 @app.get('/enter')
 def enter():
- slug=request.args.get('slug','');
+ slug=request.args.get('slug','').strip().lower();
  if not re.fullmatch(r'[a-z0-9-]{3,40}',slug): abort(400)
  return redirect('/room/'+slug+'/')
 @app.post('/register')
@@ -249,5 +249,8 @@ TOOLS='''<a href="/">← 図鑑</a><h1>{{label}}</h1>
 {% else %}{% if kind in ('relations','family') %}<div class="panel" style="overflow:auto"><svg id="graph" width="640" height="420" viewBox="0 0 640 420"></svg></div><script>const edges={{items|map(attribute=1)|list|tojson}},names={{names|tojson}},svg=document.querySelector('#graph'),ns='http://www.w3.org/2000/svg';let ids=[...new Set(edges.flatMap(e=>[e.a,e.b]))],pos={};ids.forEach((id,i)=>{let a=i*2*Math.PI/ids.length;pos[id]=[320+240*Math.cos(a),210+155*Math.sin(a)]});function el(t,a,txt){let x=document.createElementNS(ns,t);Object.entries(a).forEach(([k,v])=>x.setAttribute(k,v));if(txt)x.textContent=txt;svg.append(x)}edges.forEach(e=>{let a=pos[e.a],b=pos[e.b];el('line',{x1:a[0],y1:a[1],x2:b[0],y2:b[1],stroke:/^#[0-9a-f]{6}$/i.test(e.color)?e.color:'#9075bb','stroke-width':2});el('text',{x:(a[0]+b[0])/2,y:(a[1]+b[1])/2,'text-anchor':'middle',fill:'#493665'},e.title)});ids.forEach(id=>{let p=pos[id];el('circle',{cx:p[0],cy:p[1],r:23,fill:'#e5daf5'});el('text',{x:p[0],y:p[1]+39,'text-anchor':'middle','font-size':12},names[id])})</script>{% endif %}
 {% for i,x in items %}<div class="panel"><h2>{{x.title}} {% if x.private %}（非公開）{% endif %}</h2><p>{{x.date}} {{x.parent}}</p>{% if kind in ('relations','family') %}<p>{{names.get(x.a)}} → {{names.get(x.b)}}</p>{% endif %}<p style="white-space:pre-wrap">{{x.body}}</p>{% for id in x.members if id in names %}<a class="btn" href="/c/{{id}}">{{names[id]}}</a> {% endfor %}{% if admin %}<form method="post"><input type="hidden" name="csrf" value="{{csrf}}"><button class="danger" name="remove" value="{{i}}">削除</button></form>{% endif %}</div>{% endfor %}
 {% if admin %}<form class="panel" method="post"><input type="hidden" name="csrf" value="{{csrf}}"><h2>新規追加</h2><label>名称・関係名</label><input name="title" required>{% if kind in ('relations','family') %}<label>キャラ1</label><select name="a">{% for r in rows %}<option value="{{r.id}}">{{r.name}}</option>{% endfor %}</select><label>キャラ2</label><select name="b">{% for r in rows %}<option value="{{r.id}}">{{r.name}}</option>{% endfor %}</select><label>線の色</label><input type="color" name="color" value="#9075bb">{% elif kind in ('groups','favorites') %}<label>親グループ名（任意）</label><input name="parent"><label>メンバー（複数選択）</label>{% for r in rows %}<label><input type="checkbox" name="members" value="{{r.id}}"> {{r.name}}</label>{% endfor %}{% elif kind=='timeline' %}<label>日付・年代</label><input name="date">{% endif %}<label>説明</label><textarea name="body"></textarea><label><input type="checkbox" name="private" {% if kind=='notes' %}checked{% endif %}> 非公開</label><p><button>追加する</button></p></form>{% endif %}{% endif %}'''
+@app.errorhandler(404)
+def missing(e):
+ return page('<div class="panel"><h1>ページが見つかりません</h1><p>キャラクターが削除されたか、非公開になっている可能性があります。管理者の場合はログインを確認してください。</p>{% if room %}<a class="btn" href="/">図鑑へ戻る</a> <a href="/login">管理者ログイン</a>{% endif %} <a href="{{site_home}}">ホーム</a></div>'),404
 if __name__=='__main__': app.run(port=8000)
 
