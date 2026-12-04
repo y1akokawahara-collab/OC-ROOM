@@ -6,6 +6,11 @@ from openpyxl import load_workbook, Workbook
 from PIL import Image
 from werkzeug.security import check_password_hash, generate_password_hash
 app=Flask(__name__)
+from flask import send_from_directory
+
+@app.route('/apple-touch-icon.png')
+def home_icon():
+    return send_from_directory(app.root_path, 'apple-touch-icon.png')
 app.secret_key=os.environ.get('SECRET_KEY') or secrets.token_hex(32)
 app.config.update(MAX_CONTENT_LENGTH=30*1024*1024, SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE='Lax', SESSION_COOKIE_SECURE=os.environ.get('HTTPS','1')=='1')
 root=Path(os.environ.get('DATA_DIR','data')); root.mkdir(parents=True,exist_ok=True)
