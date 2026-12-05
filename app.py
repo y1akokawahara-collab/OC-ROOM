@@ -260,6 +260,11 @@ def listing():
  guard()
  with accounts() as c: c.execute('UPDATE accounts SET listed=? WHERE slug=?',(int('listed' in request.form),ctx.room))
  flash('掲載設定を保存しました。'); return redirect('/')
+DEFAULT_PROFILE_FIELDS = ('読み', '年齢', '性別', '身長', '種族', '職業', 'クラス', '部活', '好き', '嫌い', '血液型', '能力', '特性', '一人称', '二人称', '誕生日')
+
+def default_profile():
+ return dict.fromkeys(DEFAULT_PROFILE_FIELDS, '')
+
 @app.post('/new')
 def new():
  guard()
@@ -281,7 +286,7 @@ def new():
   for i in range(count):
    name=names[i].strip() if i<len(names) else ''
    if not name and i>=len(images): continue
-   cid=c.execute('INSERT INTO chars(name,fields,grp) VALUES(?,?,?)',(name,json.dumps({'身長':'','能力':'','性別':''},ensure_ascii=False),'未分類')).lastrowid; ids.append(cid)
+   cid=c.execute('INSERT INTO chars(name,fields,grp) VALUES(?,?,?)',(name,json.dumps(default_profile(),ensure_ascii=False),'未分類')).lastrowid; ids.append(cid)
    if i<len(images): c.execute('INSERT INTO pics(cid,data) VALUES(?,?)',(cid,images[i]))
  flash(str(len(ids))+'人のキャラクターを追加しました。')
  return redirect('/edit/'+str(ids[0]) if len(ids)==1 else '/#char-'+str(ids[0]) if ids else '/manage')
@@ -290,8 +295,9 @@ def edit(id):
  guard()
  with db() as c:
   r=get(c,id); f=json.loads(r['fields']);
-  if list(f)==['身長','能力','性格'] and not f['性格']:
-   f={'性別' if k=='性格' else k:v for k,v in f.items()}
+  if set(f) in ({'身長','能力','性格'},{'身長','能力','性別'}):
+   if '性格' in f and not f['性格']: f.pop('性格')
+   f={**default_profile(),**f}
   pics=c.execute('SELECT id FROM pics WHERE cid=?',(id,)).fetchall()
   if request.method=='POST':
    nf={k.strip():v for k,v in zip(request.form.getlist('key'),request.form.getlist('val')) if k.strip()}; edited=set(json.loads(r['edited']))|{k for k in set(f)|set(nf) if f.get(k)!=nf.get(k)}
@@ -706,6 +712,62 @@ CAL55='''<form class="panel"><select name="month" onchange="this.form.submit()">
 JOBS55='''<form class="panel"><select name="field" onchange="this.form.submit()">{% for f in fields %}<option {% if f==field %}selected{% endif %}>{{f}}</option>{% endfor %}</select></form>{% for v,rs in buckets|dictsort %}<section class="panel"><h2>{{v}}（{{rs|length}}人）</h2>{{cards(rs)}}</section>{% else %}<p>該当するプロフィール項目がありません。</p>{% endfor %}{% if admin %}<form class="panel" method="post"><input type="hidden" name="csrf" value="{{csrf}}"><label>分類するプロフィール項目（1行1項目）</label><textarea name="fields">{{fields|join('\n')}}</textarea><button>保存</button></form>{% endif %}'''
 ITEM55='''{% for x in items %}<section class="panel"><h2>{{x.title}}</h2><p>{{x.category}} / {{x.world}}</p><div class="gallery">{% for im in images if im.ref==x.id %}<img src="/extra-image/{{im.id}}" style="max-height:220px">{% endfor %}</div><p style="white-space:pre-wrap">{{x.body}}</p><p>{{x.history}}</p><p>{{x.custom}}</p><p>製作者：{% if x.maker in byid %}<a href="/c/{{x.maker}}">{{byid[x.maker].name}}</a>{% endif %}</p><p>所有者：{% for id in x.owners if id in byid %}<a href="/c/{{id}}">{{byid[id].name}}</a> {% endfor %}</p>{% if admin %}<a href="?edit={{x.id}}#edit">編集</a><form method="post"><input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="id" value="{{x.id}}"><button name="act" value="delete" onclick="return confirm('削除しますか？')">削除</button></form>{% endif %}</section>{% endfor %}{% if admin %}<form id="edit" class="panel" method="post" enctype="multipart/form-data"><input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="id" value="{{edit.get('id','')}}">{% for k,l in [('title','名称'),('category','分類'),('world','所属世界'),('body','能力・説明'),('history','来歴'),('custom','自由項目')] %}<label>{{l}}</label><textarea name="{{k}}">{{edit.get(k,'')}}</textarea>{% endfor %}<label>製作者</label><select name="maker"><option value="">未設定</option>{% for r in rows %}<option value="{{r.id}}" {% if r.id|string==edit.get('maker') %}selected{% endif %}>{{r.name or '名前未設定'}}</option>{% endfor %}</select><label>所有者</label><div class="memberpick">{% for r in rows %}<label><input type="checkbox" name="owners" value="{{r.id}}" {% if r.id|string in edit.get('owners',[]) %}checked{% endif %}>{{r.name or '名前未設定'}}</label>{% endfor %}</div><input type="file" name="images" multiple accept="image/*"><label><input type="checkbox" name="private" {% if edit.get('private') %}checked{% endif %}>非公開</label><button>保存</button></form>{% endif %}'''
 VOTE55='''{% for e in events %}<a class="btn" href="?event={{e.id}}">{{e.title}}</a> {% endfor %}{% if event %}<h2>{{event.title}}</h2><p>{{event.start}} 〜 {{event.end}} / 最大{{event.limit}}人に投票</p><div class="grid">{% for r in candidates %}<div class="tile">{% if r.pic %}<img class="portrait" src="/pic/{{r.pic}}">{% endif %}<div><a href="/c/{{r.id}}">{{r.name or '名前未設定'}}</a>{% if event.live or (event.end and today>event.end) or admin %}<p>{{counts.get(r.id,0)}}票</p>{% endif %}{% if active %}<form method="post"><input type="hidden" name="csrf" value="{{csrf}}"><button name="cid" value="{{r.id}}">投票</button></form>{% endif %}</div></div>{% endfor %}</div>{% endif %}{% if admin %}<form class="panel" method="post"><input type="hidden" name="csrf" value="{{csrf}}"><label>イベント名</label><input name="title" required><label>開始日</label><input type="date" name="start"><label>終了日</label><input type="date" name="end"><label>グループ</label><select name="group"><option value="">全体</option>{% for g in groups %}<option>{{g}}</option>{% endfor %}</select><label>投票可能人数</label><input type="number" name="limit" min="1" max="20" value="1"><label><input type="checkbox" name="live" checked>途中結果公開</label><button name="act" value="create">開催</button></form>{% endif %}'''
+
+
+# v6.7: room-specific website directory
+from urllib.parse import urlsplit
+MENU_ITEMS.append(('websites','ホームページ一覧'))
+_previous_menu67=menu_enabled
+def menu_enabled():
+ values=_previous_menu67()
+ if getattr(ctx,'room',None) and (roomroot()/'oc.sqlite').exists():
+  with db() as c:
+   if not c.execute("SELECT 1 FROM meta WHERE k='v67:menu'").fetchone():
+    values=list(dict.fromkeys(values+['websites']))
+    extra_save(c,'menu:enabled',values)
+    c.execute("INSERT INTO meta VALUES('v67:menu','1')")
+ return values
+
+def valid_website_url(value):
+ if not value or len(value)>2048 or any(ch.isspace() or ord(ch)<32 for ch in value) or '\\' in value: return False
+ try:
+  u=urlsplit(value)
+  return u.scheme.lower() in ('http','https') and bool(u.hostname) and u.username is None and u.password is None and (u.port is None or 0<u.port<65536)
+ except ValueError: return False
+
+@app.route('/tools/websites',methods=['GET','POST'])
+def websites():
+ if not admin() and 'websites' not in menu_enabled(): abort(404)
+ with db() as c:
+  if request.method=='POST':
+   guard()
+   c.execute('BEGIN IMMEDIATE')
+   sites=extra_meta(c,'v67:websites',[])
+   sid=request.form.get('id',''); action=request.form.get('act','save')
+   existing=next((x for x in sites if x['id']==sid),None)
+   if sid and existing is None: abort(404)
+   if action=='delete':
+    if existing is None: abort(404)
+    sites.remove(existing)
+   elif action=='save':
+    title=request.form.get('title','').strip()[:150]; url=request.form.get('url','').strip(); desc=request.form.get('desc','').strip()[:2000]
+    if not valid_website_url(url):
+     flash('http:// または https:// から始まる正しいURLを入力してください。'); return redirect('/tools/websites'+('?edit='+sid if sid else ''))
+    item=dict(id=sid or secrets.token_hex(12),title=title or urlsplit(url).hostname,url=url,desc=desc,private='private' in request.form)
+    if existing is not None: sites[sites.index(existing)]=item
+    else: sites.append(item)
+   else: abort(400)
+   extra_save(c,'v67:websites',sites)
+   flash('ホームページ一覧を更新しました。'); return redirect('/tools/websites')
+  sites=extra_meta(c,'v67:websites',[])
+  edit=next((x for x in sites if x['id']==request.args.get('edit')), {}) if admin() else {}
+  sites=[x for x in sites if admin() or not x.get('private')]
+ return page(WEBSITES67,sites=sites,edit=edit)
+
+WEBSITES67='''<a href="/">← 図鑑</a><h1>ホームページ一覧</h1>
+<style>.sitecard{display:flex;gap:12px;align-items:flex-start}.sitecard .siteicon{flex:none;background:#eee8f8;border-radius:10px;padding:10px;color:#7056a5}.sitecard .siteinfo{min-width:0;flex:1;overflow-wrap:anywhere}.sitecard h2{margin:0 0 5px}.sitecard p{margin:7px 0;white-space:pre-wrap}.sitecard .btn{padding:8px 12px;font-size:14px}</style>
+{% for x in sites %}<section class="panel sitecard"><div class="siteicon" aria-hidden="true">↗</div><div class="siteinfo"><h2>{{x.title}}</h2>{% if x.private %}<small>非公開</small>{% endif %}<div class="muted">{{x.url}}</div>{% if x.desc %}<p>{{x.desc}}</p>{% endif %}<div class="bar"><a class="btn" href="{{x.url}}" target="_blank" rel="noopener noreferrer">サイトを開く ↗</a>{% if admin %}<a href="?edit={{x.id}}#siteedit">編集</a><form method="post" onsubmit="return confirm('このリンクを削除しますか？')"><input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="id" value="{{x.id}}"><button class="danger" name="act" value="delete">削除</button></form>{% endif %}</div></div></section>{% else %}<div class="panel muted">登録されたホームページはありません。</div>{% endfor %}
+{% if admin %}<form class="panel" id="siteedit" method="post"><h2>{{'ホームページを編集' if edit else 'ホームページを追加'}}</h2><input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="id" value="{{edit.get('id','')}}"><label>サイト名（任意）</label><input name="title" maxlength="150" value="{{edit.get('title','')}}"><label>URL</label><input type="url" name="url" required maxlength="2048" placeholder="https://" value="{{edit.get('url','')}}"><label>紹介文（任意）</label><textarea name="desc" maxlength="2000">{{edit.get('desc','')}}</textarea><label><input type="checkbox" name="private" {% if edit.get('private') %}checked{% endif %}>非公開（管理者のみ）</label><p><button name="act" value="save">保存</button> {% if edit %}<a href="/tools/websites">キャンセル</a>{% endif %}</p></form>{% endif %}'''
 
 if __name__=='__main__': app.run(port=8000)
 
