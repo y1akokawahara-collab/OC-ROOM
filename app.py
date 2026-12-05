@@ -281,7 +281,7 @@ def new():
   for i in range(count):
    name=names[i].strip() if i<len(names) else ''
    if not name and i>=len(images): continue
-   cid=c.execute('INSERT INTO chars(name,fields,grp) VALUES(?,?,?)',(name,json.dumps({'身長':'','能力':'','性格':''},ensure_ascii=False),'未分類')).lastrowid; ids.append(cid)
+   cid=c.execute('INSERT INTO chars(name,fields,grp) VALUES(?,?,?)',(name,json.dumps({'身長':'','能力':'','性別':''},ensure_ascii=False),'未分類')).lastrowid; ids.append(cid)
    if i<len(images): c.execute('INSERT INTO pics(cid,data) VALUES(?,?)',(cid,images[i]))
  flash(str(len(ids))+'人のキャラクターを追加しました。')
  return redirect('/edit/'+str(ids[0]) if len(ids)==1 else '/#char-'+str(ids[0]) if ids else '/manage')
@@ -289,7 +289,10 @@ def new():
 def edit(id):
  guard()
  with db() as c:
-  r=get(c,id); f=json.loads(r['fields']); pics=c.execute('SELECT id FROM pics WHERE cid=?',(id,)).fetchall()
+  r=get(c,id); f=json.loads(r['fields']);
+  if list(f)==['身長','能力','性格'] and not f['性格']:
+   f={'性別' if k=='性格' else k:v for k,v in f.items()}
+  pics=c.execute('SELECT id FROM pics WHERE cid=?',(id,)).fetchall()
   if request.method=='POST':
    nf={k.strip():v for k,v in zip(request.form.getlist('key'),request.form.getlist('val')) if k.strip()}; edited=set(json.loads(r['edited']))|{k for k in set(f)|set(nf) if f.get(k)!=nf.get(k)}
    c.execute('UPDATE chars SET name=?,fields=?,grp=?,auto=?,weight=?,public=?,edited=? WHERE id=?',(request.form['name'],json.dumps(nf,ensure_ascii=False),('' if request.form['grp'].strip().casefold()=='sheet1' else request.form['grp']),int('auto' in request.form),request.form.get('weight',''),int('public' in request.form),json.dumps(list(edited),ensure_ascii=False),id))
